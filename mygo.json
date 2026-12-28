@@ -1,0 +1,16 @@
+{
+  "name": "Bili23 MyGo",
+  "identifier": "cn.scott-sloan.bili23-mygo",
+  "slug": "bili23-mygo",
+  "version": "1.0.0",
+  "icon": "assets/icon.png",
+  "out": "build",
+  "macos": {
+    "minimumSystemVersion": "13.0"
+  },
+  "linux": {
+    "comment": "跨平台 B 站视频下载工具（Bili23 MyGo 原生版）",
+    "categories": ["AudioVideo", "Network", "Utility"],
+    "webview": false
+  }
+}
