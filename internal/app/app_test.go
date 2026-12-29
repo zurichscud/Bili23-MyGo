@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -162,7 +164,7 @@ func TestParseViewSelectionAndFallbackPreview(t *testing.T) {
 			},
 		},
 	}
-	a.previewSel = &bilibili.ResolvedSelection{
+	fallbackSel := &bilibili.ResolvedSelection{
 		MediaType:          bilibili.MediaDASH,
 		RequestedQualityID: bilibili.VideoQuality4K,
 		ActualQualityID:    bilibili.VideoQuality4K,
@@ -175,21 +177,50 @@ func TestParseViewSelectionAndFallbackPreview(t *testing.T) {
 		EstimatedVideoSize: 120 << 20,
 		EstimatedAudioSize: 25 << 20,
 	}
+	a.previewSel = fallbackSel
+
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	a.previewFn = func(_ context.Context, ep *bilibili.Episode, opts download.TaskOptions) (*bilibili.PlayInfo, *bilibili.ResolvedSelection, error) {
+		return &bilibili.PlayInfo{
+			MediaType:          bilibili.MediaDASH,
+			AvailableQualities: []int{bilibili.VideoQuality4K},
+			AudioOrder:         []int{bilibili.AudioQualityHiRes},
+		}, fallbackSel, nil
+	}
 
 	tr := ui.NewTester(a.view, 1220, 800)
 
 	if !tr.HasText("✓ 已下载") {
 		t.Fatalf("expected downloaded marker badge in parse list")
 	}
-	if !tr.HasText("所选 AV1 不可用，将回退至 HEVC") {
-		t.Fatalf("expected codec fallback warning chip")
+	if !tr.HasText("请勾选需要下载的视频条目以查看媒体流与预估大小") {
+		t.Fatalf("expected empty-selection prompt when no episode is checked, got texts: %v", tr.Texts())
+	}
+	if tr.HasText("所选 AV1 不可用，将回退至 HEVC") {
+		t.Fatalf("expected no stale codec fallback chip when no episode is checked")
 	}
 	if err := tr.Click("选未下载"); err != nil {
 		t.Fatalf("click 选未下载: %v", err)
 	}
+	timeout := time.After(2 * time.Second)
+	for a.previewLoading || a.previewSel == nil {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-timeout:
+			t.Fatalf("timed out waiting for preview callback")
+		}
+	}
+	tr.Frame()
 	if a.parseResult.Episodes[0].Selected || !a.parseResult.Episodes[1].Selected {
 		t.Fatalf("expected only undownloaded episode selected: [0]=%v [1]=%v",
 			a.parseResult.Episodes[0].Selected, a.parseResult.Episodes[1].Selected)
+	}
+	if !tr.HasText("所选 AV1 不可用，将回退至 HEVC") {
+		t.Fatalf("expected codec fallback warning chip after selecting episode, got texts: %v", tr.Texts())
 	}
 }
 
@@ -504,14 +535,17 @@ func TestDownloadMultiPVideoGrouping(t *testing.T) {
 	}
 }
 
-// Downloaded subtitles on completed tasks can be opened, searched, track-switched,
-// and toggled between Timeline and Raw modes in the built-in Subtitle Viewer.
+// Completed list hides "查看字幕" buttons and download timestamps; clicking a record
+// with subtitles opens the dedicated Subtitle Viewer page with a Back button to return.
 func TestSubtitleViewerOpenFilterAndSwitchTracks(t *testing.T) {
 	dir := t.TempDir()
 	zhSub := filepath.Join(dir, "ep1.字幕.zh-CN.srt")
 	enSub := filepath.Join(dir, "ep1.字幕.en-US.lrc")
 	_ = os.WriteFile(zhSub, []byte("1\n00:00:01,500 --> 00:00:04,000\n为什么要演奏春日影！\n\n2\n00:00:05,000 --> 00:00:08,000\n这是一辈子的乐队。\n"), 0o644)
 	_ = os.WriteFile(enSub, []byte("[00:01.50]Why did you play Haruhikage!\n[00:05.00]A band for a lifetime.\n"), 0o644)
+
+	doneTS := int64(1772841600)
+	doneTimeText := formatDateTime(doneTS)
 
 	cfg := config.Load(dir)
 	cfg.DownloadPath = dir
@@ -523,11 +557,39 @@ func TestSubtitleViewerOpenFilterAndSwitchTracks(t *testing.T) {
 	_ = st.SaveTasks("completed.json", []*download.Task{
 		{
 			ID: "done-1", Title: "春日影 Live 现场", Status: download.StatusCompleted,
-			Progress: 100, TotalSize: 80 << 20, CompletedAt: 1772841600,
-			DownloadDir: dir, BaseName: "ep1", OutputPath: filepath.Join(dir, "ep1.mp4"),
-			Options: download.TaskOptions{Types: download.TypeVideo | download.TypeAudio | download.TypeSubtitle, VideoContainer: "mp4"},
+			Progress: 100, TotalSize: 80 << 20, CompletedAt: doneTS,
+			DownloadDir: dir, BaseName: "ep1", OutputPath: zhSub,
+			Options: download.TaskOptions{Types: download.TypeSubtitle},
 			DownloadedSubtitles: []additional.SubtitleTrackInfo{
 				{File: zhSub, Title: "中文（中国）", Language: "chi", Kind: "subtitle"},
+				{File: enSub, Title: "English", Language: "eng", Kind: "subtitle"},
+			},
+		},
+		{
+			ID: "grp-1", Title: "P1 序章字幕", Status: download.StatusCompleted,
+			Progress: 100, TotalSize: 12 << 10, CompletedAt: doneTS,
+			DownloadDir: dir, BaseName: "p1", OutputPath: zhSub,
+			Options: download.TaskOptions{Types: download.TypeSubtitle},
+			Episode: &bilibili.Episode{
+				Attribute: bilibili.AttrVideo | bilibili.AttrPart,
+				BVID: "BV1SubMultiP", CID: 1, PartNumber: 1, Number: "1",
+				Title: "P1 序章字幕", ParentTitle: "分P字幕合集", Uploader: "字幕组",
+			},
+			DownloadedSubtitles: []additional.SubtitleTrackInfo{
+				{File: zhSub, Title: "中文（中国）", Language: "chi", Kind: "subtitle"},
+			},
+		},
+		{
+			ID: "grp-2", Title: "P2 终章字幕", Status: download.StatusCompleted,
+			Progress: 100, TotalSize: 10 << 10, CompletedAt: doneTS,
+			DownloadDir: dir, BaseName: "p2", OutputPath: enSub,
+			Options: download.TaskOptions{Types: download.TypeSubtitle},
+			Episode: &bilibili.Episode{
+				Attribute: bilibili.AttrVideo | bilibili.AttrPart,
+				BVID: "BV1SubMultiP", CID: 2, PartNumber: 2, Number: "2",
+				Title: "P2 终章字幕", ParentTitle: "分P字幕合集", Uploader: "字幕组",
+			},
+			DownloadedSubtitles: []additional.SubtitleTrackInfo{
 				{File: enSub, Title: "English", Language: "eng", Kind: "subtitle"},
 			},
 		},
@@ -537,14 +599,27 @@ func TestSubtitleViewerOpenFilterAndSwitchTracks(t *testing.T) {
 	a.page = pageCompleted
 
 	tr := ui.NewTester(a.view, 1220, 800)
-	if err := tr.Click("查看字幕 (2)"); err != nil {
-		t.Fatalf("click 查看字幕 (2): %v", err)
+	for _, txt := range tr.Texts() {
+		if strings.Contains(txt, "查看字幕") {
+			t.Fatalf("expected no 查看字幕 button in completed list, found %q", txt)
+		}
+		if strings.Contains(txt, doneTimeText) {
+			t.Fatalf("expected no download timestamp %q in completed list, found %q", doneTimeText, txt)
+		}
+	}
+
+	// Click standalone completed record to enter dedicated Subtitle Viewer page
+	if err := tr.Click("春日影 Live 现场"); err != nil {
+		t.Fatalf("click completed record 春日影 Live 现场: %v", err)
 	}
 	if !a.subViewer.open {
-		t.Fatalf("expected subtitle viewer modal open")
+		t.Fatalf("expected dedicated subtitle viewer page open")
 	}
 	if !tr.HasText("为什么要演奏春日影！") || !tr.HasText("这是一辈子的乐队。") {
 		t.Fatalf("expected Chinese SRT subtitle cues rendered in timeline mode")
+	}
+	if tr.HasText("搜索已完成任务…") {
+		t.Fatalf("expected completed list replaced by dedicated subtitle viewer page")
 	}
 
 	// Switch to English track
@@ -563,12 +638,29 @@ func TestSubtitleViewerOpenFilterAndSwitchTracks(t *testing.T) {
 		t.Fatalf("expected raw LRC text rendered in raw mode")
 	}
 
-	// Close viewer
-	if err := tr.Click("关闭"); err != nil {
-		t.Fatalf("close subtitle viewer: %v", err)
+	// Click Back to return to Completed list
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from subtitle viewer page: %v", err)
 	}
 	if a.subViewer.open {
-		t.Fatalf("expected subtitle viewer closed")
+		t.Fatalf("expected subtitle viewer page closed after clicking 返回")
+	}
+	if !tr.HasText("分P字幕合集") {
+		t.Fatalf("expected completed list visible again after returning")
+	}
+
+	// Click multi-P completed sub-row to open its dedicated Subtitle Viewer page
+	if err := tr.Click("P2 终章字幕"); err != nil {
+		t.Fatalf("click multi-P sub-row P2 终章字幕: %v", err)
+	}
+	if !a.subViewer.open || !tr.HasText("Why did you play Haruhikage!") {
+		t.Fatalf("expected clicking multi-P subtitle row to open dedicated subtitle viewer page")
+	}
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from multi-P subtitle viewer page: %v", err)
+	}
+	if a.subViewer.open {
+		t.Fatalf("expected subtitle viewer page closed after second 返回")
 	}
 }
 
@@ -629,16 +721,17 @@ func TestRenderScreenshots(t *testing.T) {
 
 	// Dedicated preview for multi-part (分P) video
 	savedRes := a.parseResult
+	sampleDesc := "本系列带你从零系统掌握 TypeScript 核心类型系统与工程实践。\n第一部分：基础类型、接口、联合类型与类型收窄\n第二部分：泛型、条件类型与工具类型源码解析\n第三部分：结合 VS Code 与实际项目完成类型体操与重构实战。"
 	a.parseResult = &bilibili.ParseResult{
 		Title:      "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片",
 		Category:   "分P视频",
 		ParserType: "video",
 		SourceURL:  "https://www.bilibili.com/video/BV1MyGoMultiP",
 		Episodes: []*bilibili.Episode{
-			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 101, PartNumber: 1, Number: "1", Title: "P1 序章：为什么我们要组一辈子乐队", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1420, Uploader: "邦邦研究院", PubTime: 1772841600, InDownloadHistory: true, Selected: true},
-			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 102, PartNumber: 2, Number: "2", Title: "P2 春日影：全剧转折点与镜头调度剖析", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1685, Uploader: "邦邦研究院", PubTime: 1772841600, Selected: true},
-			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 103, PartNumber: 3, Number: "3", Title: "P3 碧天伴走与诗超绊的情感爆发", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1940, Uploader: "邦邦研究院", PubTime: 1772841600},
-			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 104, PartNumber: 4, Number: "4", Title: "P4 迷星叫与终章伏笔回收", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1510, Uploader: "邦邦研究院", PubTime: 1772841600, Badge: "充电专属"},
+			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 101, PartNumber: 1, Number: "1", Title: "P1 序章：为什么我们要组一辈子乐队", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1420, Uploader: "邦邦研究院", PubTime: 1772841600, Description: sampleDesc, InDownloadHistory: true, Selected: true},
+			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 102, PartNumber: 2, Number: "2", Title: "P2 春日影：全剧转折点与镜头调度剖析", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1685, Uploader: "邦邦研究院", PubTime: 1772841600, Description: sampleDesc, Selected: true},
+			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 103, PartNumber: 3, Number: "3", Title: "P3 碧天伴走与诗超绊的情感爆发", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1940, Uploader: "邦邦研究院", PubTime: 1772841600, Description: sampleDesc},
+			{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1MyGoMultiP", CID: 104, PartNumber: 4, Number: "4", Title: "P4 迷星叫与终章伏笔回收", ParentTitle: "BanG Dream! It's MyGO!!!!! 全集深度解析与乐理拉片", Duration: 1510, Uploader: "邦邦研究院", PubTime: 1772841600, Description: sampleDesc, Badge: "充电专属"},
 		},
 	}
 	a.previewEp = a.parseResult.Episodes[0]
@@ -818,4 +911,1436 @@ func TestRenderScreenshots(t *testing.T) {
 	save(tr2, "subtitle_viewer_light.png")
 	tr2.SetDark(true)
 	save(tr2, "subtitle_viewer_dark.png")
+}
+
+func TestCollectParseHeroMetaUploaderUID(t *testing.T) {
+	// Uniform uploader, UID, and avatar populate all fields.
+	uniform := &bilibili.ParseResult{
+		Episodes: []*bilibili.Episode{
+			{Uploader: "测试UP", UploaderUID: 946974, UploaderPic: "https://i0.hdslb.com/bfs/face/a.jpg"},
+			{Uploader: "测试UP", UploaderUID: 946974, UploaderPic: "https://i0.hdslb.com/bfs/face/a.jpg"},
+		},
+	}
+	got := collectParseHeroMeta(uniform, nil)
+	if got.uploader != "测试UP" || got.uploaderUID != 946974 || got.uploaderPic != "https://i0.hdslb.com/bfs/face/a.jpg" {
+		t.Fatalf("uniform meta = %+v, want uploader=测试UP uid=946974 pic=https://i0.hdslb.com/bfs/face/a.jpg", got)
+	}
+
+	// Mixed UIDs with the same uploader name clear UID and avatar.
+	mixedUID := &bilibili.ParseResult{
+		Episodes: []*bilibili.Episode{
+			{Uploader: "同名UP", UploaderUID: 100, UploaderPic: "https://i0.hdslb.com/bfs/face/a.jpg"},
+			{Uploader: "同名UP", UploaderUID: 200, UploaderPic: "https://i0.hdslb.com/bfs/face/b.jpg"},
+		},
+	}
+	got = collectParseHeroMeta(mixedUID, nil)
+	if got.uploader != "同名UP" || got.uploaderUID != 0 || got.uploaderPic != "" {
+		t.Fatalf("mixed UID meta = %+v, want uploader=同名UP uid=0 pic=\"\"", got)
+	}
+
+	// Mixed uploader names clear both uploader and UID.
+	mixedName := &bilibili.ParseResult{
+		Episodes: []*bilibili.Episode{
+			{Uploader: "UP甲", UploaderUID: 100, UploaderPic: "https://i0.hdslb.com/bfs/face/a.jpg"},
+			{Uploader: "UP乙", UploaderUID: 200, UploaderPic: "https://i0.hdslb.com/bfs/face/b.jpg"},
+		},
+	}
+	got = collectParseHeroMeta(mixedName, nil)
+	if got.uploader != "" || got.uploaderUID != 0 || got.uploaderPic != "" {
+		t.Fatalf("mixed name meta = %+v, want uploader=\"\" uid=0 pic=\"\"", got)
+	}
+}
+
+func TestClickUploaderOpensSpaceAndBackRestoresVideo(t *testing.T) {
+	a := newTestApp(t)
+	videoURL := "https://www.bilibili.com/video/BV1RA2jzMEUy"
+	a.urlInput = videoURL
+	videoRes := &bilibili.ParseResult{
+		Title:      "示例视频标题",
+		Category:   "投稿视频",
+		ParserType: "video",
+		SourceURL:  videoURL,
+		Episodes: []*bilibili.Episode{
+			{
+				Attribute:   bilibili.AttrVideo | bilibili.AttrNormal,
+				BVID:        "BV1RA2jzMEUy",
+				CID:         1,
+				Title:       "示例视频标题",
+				Number:      "1",
+				Duration:    180,
+				Uploader:    "测试UP",
+				UploaderUID: 946974,
+				Selected:    true,
+			},
+		},
+	}
+	a.parseResult = videoRes
+	a.previewEp = videoRes.Episodes[0]
+	a.previewSel = &bilibili.ResolvedSelection{
+		MediaType:       bilibili.MediaDASH,
+		ActualQualityID: bilibili.VideoQuality1080P,
+	}
+
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	var gotURL string
+	var gotPage int
+	var parseCalls int
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		parseCalls++
+		gotURL = rawURL
+		gotPage = page
+		return &bilibili.ParseResult{
+			Title:       "测试UP",
+			Category:    "UP主空间",
+			ParserType:  "space",
+			SourceURL:   rawURL,
+			Pagination:  true,
+			CurrentPage: 1,
+			TotalPages:  1,
+			TotalItems:  1,
+			Episodes: []*bilibili.Episode{
+				{
+					Attribute:   bilibili.AttrVideo | bilibili.AttrSpace | bilibili.AttrNeedParse,
+					BVID:        "BV1SpaceItem1",
+					Title:       "空间投稿 1",
+					Number:      "1",
+					Duration:    120,
+					Uploader:    "测试UP",
+					UploaderUID: 946974,
+				},
+			},
+		}, nil
+	}
+
+	drainPosted := func() {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+				return
+			case <-timeout:
+				t.Fatalf("timed out waiting for posted parse callback")
+			}
+		}
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+	if err := tr.Click("UP: 测试UP"); err != nil {
+		t.Fatalf("click hero uploader button: %v", err)
+	}
+	if !a.parsing {
+		t.Fatalf("expected a.parsing == true after clicking uploader")
+	}
+	if !tr.HasText("正在进入 测试UP 的空间…") {
+		t.Fatalf("expected loading status text while entering space, got texts: %v", tr.Texts())
+	}
+
+	drainPosted()
+	tr.Frame()
+
+	if gotURL != "https://space.bilibili.com/946974" || gotPage != 1 {
+		t.Fatalf("parseFn called with (%q, %d), want (\"https://space.bilibili.com/946974\", 1)", gotURL, gotPage)
+	}
+	if a.parseResult == nil || a.parseResult.ParserType != "space" {
+		t.Fatalf("expected parseResult.ParserType == \"space\", got %+v", a.parseResult)
+	}
+	if len(a.parseNavStack) != 1 {
+		t.Fatalf("expected parseNavStack len 1, got %d", len(a.parseNavStack))
+	}
+	if !tr.HasText("来自：示例视频标题") {
+		t.Fatalf("expected back breadcrumb 来自：示例视频标题 on space page, got texts: %v", tr.Texts())
+	}
+	// On the space page, the uploader name renders as plain text rather than a navigable button.
+	if !tr.HasText("UP: 测试UP") {
+		t.Fatalf("expected plain uploader text UP: 测试UP on space page, got texts: %v", tr.Texts())
+	}
+	if _, ok := tr.Find("进入 UP 主空间：测试UP"); ok {
+		t.Fatalf("expected row uploader button disabled/absent on space page")
+	}
+	_ = tr.Click("UP: 测试UP")
+	if a.parsing || parseCalls != 1 || len(a.parseNavStack) != 1 {
+		t.Fatalf("clicking plain uploader text on space page must not re-navigate: parsing=%v calls=%d stack=%d", a.parsing, parseCalls, len(a.parseNavStack))
+	}
+
+	// First 返回 restores original video and preview state.
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from space: %v", err)
+	}
+	if a.parseResult == nil || a.parseResult.SourceURL != videoURL {
+		t.Fatalf("expected restored video URL %q, got %+v", videoURL, a.parseResult)
+	}
+	if a.previewSel == nil {
+		t.Fatalf("expected previewSel restored on video page")
+	}
+	if len(a.parseNavStack) != 0 {
+		t.Fatalf("expected parseNavStack empty after returning, got %d", len(a.parseNavStack))
+	}
+
+	// Second 返回 returns to parse home.
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from video: %v", err)
+	}
+	if a.parseResult != nil {
+		t.Fatalf("expected parseResult nil after second 返回")
+	}
+	if !tr.HasText("解析历史") {
+		t.Fatalf("expected 解析历史 visible on parse home")
+	}
+	if _, ok := tr.Find("链接输入框"); !ok {
+		t.Fatalf("expected 链接输入框 visible on parse home")
+	}
+}
+
+func TestClickRowUploaderInMixedListOpensSpace(t *testing.T) {
+	a := newTestApp(t)
+	a.parseResult = &bilibili.ParseResult{
+		Title:      "默认收藏夹",
+		Category:   "收藏夹",
+		ParserType: "favlist",
+		SourceURL:  "https://space.bilibili.com/1/favlist?fid=2",
+		Episodes: []*bilibili.Episode{
+			{
+				Attribute:   bilibili.AttrVideo | bilibili.AttrFavlist | bilibili.AttrNeedParse,
+				BVID:        "BV1FirstItem1",
+				Title:       "收藏视频甲",
+				Number:      "1",
+				Duration:    100,
+				Uploader:    "UP甲",
+				UploaderUID: 11111,
+			},
+			{
+				Attribute:   bilibili.AttrVideo | bilibili.AttrFavlist | bilibili.AttrNeedParse,
+				BVID:        "BV1SecondItem",
+				Title:       "收藏视频乙",
+				Number:      "2",
+				Duration:    200,
+				Uploader:    "UP乙",
+				UploaderUID: 22222,
+			},
+		},
+	}
+
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	var gotURL string
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		gotURL = rawURL
+		return &bilibili.ParseResult{
+			Title:      "UP甲",
+			Category:   "UP主空间",
+			ParserType: "space",
+			SourceURL:  rawURL,
+			Episodes: []*bilibili.Episode{
+				{
+					Attribute:   bilibili.AttrVideo | bilibili.AttrSpace | bilibili.AttrNeedParse,
+					BVID:        "BV1SpaceA1111",
+					Title:       "UP甲空间视频",
+					Number:      "1",
+					Duration:    90,
+					Uploader:    "UP甲",
+					UploaderUID: 11111,
+				},
+			},
+		}, nil
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+	if err := tr.Click("进入 UP 主空间：UP甲"); err != nil {
+		t.Fatalf("click row uploader button: %v", err)
+	}
+	select {
+	case fn := <-posted:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for posted callback")
+	}
+	tr.Frame()
+
+	if gotURL != "https://space.bilibili.com/11111" {
+		t.Fatalf("parseFn got URL %q, want https://space.bilibili.com/11111", gotURL)
+	}
+	if a.parseResult == nil || a.parseResult.ParserType != "space" || a.parseResult.Title != "UP甲" {
+		t.Fatalf("expected navigated to UP甲 space, got %+v", a.parseResult)
+	}
+}
+
+func TestUploaderSpaceParseFailurePreservesCurrentVideo(t *testing.T) {
+	a := newTestApp(t)
+	videoURL := "https://www.bilibili.com/video/BV1RA2jzMEUy"
+	a.urlInput = videoURL
+	videoRes := &bilibili.ParseResult{
+		Title:      "原视频",
+		Category:   "投稿视频",
+		ParserType: "video",
+		SourceURL:  videoURL,
+		Episodes: []*bilibili.Episode{
+			{
+				Attribute:   bilibili.AttrVideo | bilibili.AttrNormal,
+				BVID:        "BV1RA2jzMEUy",
+				CID:         1,
+				Title:       "原视频",
+				Number:      "1",
+				Duration:    150,
+				Uploader:    "测试UP",
+				UploaderUID: 946974,
+				Selected:    true,
+			},
+		},
+	}
+	a.parseResult = videoRes
+	a.previewEp = videoRes.Episodes[0]
+	wantSel := &bilibili.ResolvedSelection{
+		MediaType:       bilibili.MediaDASH,
+		ActualQualityID: bilibili.VideoQuality1080P,
+	}
+	a.previewSel = wantSel
+
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		return nil, errors.New("请求被风控拦截 (-352)")
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+	if err := tr.Click("UP: 测试UP"); err != nil {
+		t.Fatalf("click hero uploader button: %v", err)
+	}
+	select {
+	case fn := <-posted:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for posted callback")
+	}
+	tr.Frame()
+
+	if a.parseResult != videoRes {
+		t.Fatalf("expected original video result preserved on space parse error")
+	}
+	if a.urlInput != videoURL {
+		t.Fatalf("urlInput = %q, want restored %q", a.urlInput, videoURL)
+	}
+	if a.previewSel != wantSel {
+		t.Fatalf("expected previewSel preserved on space parse error")
+	}
+	if len(a.parseNavStack) != 0 {
+		t.Fatalf("expected parseNavStack empty on failed navigation, got %d", len(a.parseNavStack))
+	}
+	if !tr.HasText("请求被风控拦截 (-352)") {
+		t.Fatalf("expected error message displayed, got texts: %v", tr.Texts())
+	}
+}
+
+func TestOpenParseURLClearsNavStack(t *testing.T) {
+	a := newTestApp(t)
+	a.parseNavStack = []parseNavSnapshot{
+		{urlInput: "https://www.bilibili.com/video/BV1RA2jzMEUy"},
+	}
+	a.closeParsePreview()
+	if len(a.parseNavStack) != 0 {
+		t.Fatalf("expected parseNavStack cleared by closeParsePreview, got %d", len(a.parseNavStack))
+	}
+}
+
+func TestParsePreviewTopbarOmitsRefreshAndExternalOpen(t *testing.T) {
+	a := newTestApp(t)
+	a.parseResult = &bilibili.ParseResult{
+		Title:      "测试视频",
+		Category:   "投稿视频",
+		ParserType: "video",
+		SourceURL:  "https://www.bilibili.com/video/BV1RA2jzMEUy",
+		Episodes: []*bilibili.Episode{
+			{
+				Attribute: bilibili.AttrVideo | bilibili.AttrNormal,
+				BVID:      "BV1RA2jzMEUy",
+				CID:       1,
+				Title:     "测试视频",
+				Number:    "1",
+				Duration:  120,
+				Selected:  true,
+			},
+		},
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+	if _, ok := tr.Find("重新解析"); ok {
+		t.Fatalf("expected 重新解析 button removed from parse preview topbar")
+	}
+	if _, ok := tr.Find("在浏览器中打开原链接"); ok {
+		t.Fatalf("expected 在浏览器中打开原链接 button removed from parse preview topbar")
+	}
+}
+
+func TestParseHomeHistoryShowsOnlyDirectParses(t *testing.T) {
+	a := newTestApp(t)
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	drainUntil := func(done func() bool) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for !done() {
+			select {
+			case fn := <-posted:
+				fn()
+			case <-timeout:
+				t.Fatalf("timed out waiting for posted callback condition")
+			}
+		}
+	}
+
+	videoURL := "https://www.bilibili.com/video/BV1RA2jzMEUy"
+	clipURL := "https://www.bilibili.com/video/BV1ClipPaste1"
+	spaceURL := "https://space.bilibili.com/946974"
+
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		switch rawURL {
+		case videoURL:
+			return &bilibili.ParseResult{
+				Title:      "直接粘贴视频",
+				Category:   "投稿视频",
+				ParserType: "video",
+				SourceURL:  videoURL,
+				Episodes: []*bilibili.Episode{
+					{
+						Attribute:   bilibili.AttrVideo | bilibili.AttrNormal,
+						BVID:        "BV1RA2jzMEUy",
+						CID:         1,
+						Title:       "直接粘贴视频",
+						Number:      "1",
+						Duration:    120,
+						Uploader:    "测试UP",
+						UploaderUID: 946974,
+					},
+				},
+			}, nil
+		case spaceURL:
+			return &bilibili.ParseResult{
+				Title:      "间接跳转空间",
+				Category:   "UP主空间",
+				ParserType: "space",
+				SourceURL:  spaceURL,
+				Episodes: []*bilibili.Episode{
+					{
+						Attribute:   bilibili.AttrVideo | bilibili.AttrSpace | bilibili.AttrNeedParse,
+						BVID:        "BV1SpaceEp001",
+						Title:       "空间视频1",
+						Number:      "1",
+						Duration:    90,
+						Uploader:    "测试UP",
+						UploaderUID: 946974,
+					},
+				},
+			}, nil
+		case clipURL:
+			return &bilibili.ParseResult{
+				Title:      "剪贴板链接视频",
+				Category:   "投稿视频",
+				ParserType: "video",
+				SourceURL:  clipURL,
+				Episodes: []*bilibili.Episode{
+					{
+						Attribute: bilibili.AttrVideo | bilibili.AttrNormal,
+						BVID:      "BV1ClipPaste1",
+						CID:       2,
+						Title:     "剪贴板链接视频",
+						Number:    "1",
+						Duration:  100,
+					},
+				},
+			}, nil
+		default:
+			t.Errorf("unexpected parse URL: %q", rawURL)
+			return nil, context.Canceled
+		}
+	}
+
+	a.urlInput = videoURL
+	tr := ui.NewTester(a.view, 1220, 800)
+
+	// 1. Direct parse via URL input box "解析" button.
+	if err := tr.Click("解析"); err != nil {
+		t.Fatalf("click 解析: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == videoURL })
+	tr.Frame()
+
+	// 2. Indirect parse via clicking UP主 space button.
+	if err := tr.Click("UP: 测试UP"); err != nil {
+		t.Fatalf("click UP: 测试UP: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == spaceURL })
+	tr.Frame()
+
+	// Verify space URL is stored as indirect and excluded from direct list.
+	all := a.store.ListParseHistory()
+	foundSpaceIndirect := false
+	for _, e := range all {
+		if e.URL == spaceURL {
+			foundSpaceIndirect = e.Indirect
+		}
+	}
+	if !foundSpaceIndirect {
+		t.Fatalf("expected space URL stored as Indirect=true in ListParseHistory, got %+v", all)
+	}
+	for _, e := range a.store.ListDirectParseHistory() {
+		if e.URL == spaceURL {
+			t.Fatalf("expected space URL excluded from ListDirectParseHistory, got %+v", a.store.ListDirectParseHistory())
+		}
+	}
+
+	// 3. Return twice to Parse Home and verify only direct video appears in 解析历史.
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 (1): %v", err)
+	}
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 (2): %v", err)
+	}
+	if !tr.HasText("直接粘贴视频") {
+		t.Fatalf("expected direct video in Parse Home 解析历史, got texts: %v", tr.Texts())
+	}
+	if tr.HasText("间接跳转空间") {
+		t.Fatalf("expected indirect space hidden from Parse Home 解析历史, got texts: %v", tr.Texts())
+	}
+
+	// 4. Direct parse via clipboard banner "立即解析".
+	a.clipBannerURL = clipURL
+	tr.Frame()
+	if err := tr.Click("立即解析"); err != nil {
+		t.Fatalf("click 立即解析: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == clipURL })
+	tr.Frame()
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 after clipboard parse: %v", err)
+	}
+	if !tr.HasText("剪贴板链接视频") || !tr.HasText("直接粘贴视频") {
+		t.Fatalf("expected both clipboard and typed parses in Parse Home 解析历史, got texts: %v", tr.Texts())
+	}
+	if tr.HasText("间接跳转空间") {
+		t.Fatalf("expected indirect space still hidden from Parse Home 解析历史")
+	}
+}
+
+func TestSpacePageBrowseOnlyAndClickVideoOpensDetail(t *testing.T) {
+	normalEp := &bilibili.Episode{
+		Attribute:  bilibili.AttrVideo | bilibili.AttrSpace | bilibili.AttrNeedParse,
+		BVID:       "BV1SpaceVid01",
+		Title:      "空间视频一",
+		Number:     "1",
+		Duration:   180,
+		Uploader:   "测试UP",
+		SpaceOwner: "测试UP",
+	}
+	cheeseEp := &bilibili.Episode{
+		Attribute:  bilibili.AttrCheese | bilibili.AttrSpace | bilibili.AttrNeedParse,
+		EPID:       7788,
+		Title:      "空间课程二",
+		Number:     "2",
+		Duration:   600,
+		Badge:      "课程",
+		Uploader:   "测试UP",
+		SpaceOwner: "测试UP",
+	}
+	if got := episodeDetailURL(normalEp); got != "https://www.bilibili.com/video/BV1SpaceVid01" {
+		t.Fatalf("episodeDetailURL(normal) = %q, want https://www.bilibili.com/video/BV1SpaceVid01", got)
+	}
+	if got := episodeDetailURL(cheeseEp); got != "https://www.bilibili.com/cheese/play/ss7788" {
+		t.Fatalf("episodeDetailURL(cheese) = %q, want https://www.bilibili.com/cheese/play/ss7788", got)
+	}
+
+	a := newTestApp(t)
+	spaceURL := "https://space.bilibili.com/946974"
+	videoURL := "https://www.bilibili.com/video/BV1SpaceVid01"
+	a.parseResult = &bilibili.ParseResult{
+		Title:       "测试UP",
+		Category:    "UP主空间",
+		ParserType:  "space",
+		SourceURL:   spaceURL,
+		Pagination:  true,
+		CurrentPage: 1,
+		TotalPages:  1,
+		TotalItems:  2,
+		Episodes:    []*bilibili.Episode{normalEp, cheeseEp},
+	}
+
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	drainUntil := func(done func() bool) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for !done() {
+			select {
+			case fn := <-posted:
+				fn()
+			case <-timeout:
+				t.Fatalf("timed out waiting for posted callback condition")
+			}
+		}
+	}
+
+	var gotURL string
+	var gotPage int
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		gotURL = rawURL
+		gotPage = page
+		return &bilibili.ParseResult{
+			Title:      "空间视频一",
+			Category:   "投稿视频",
+			ParserType: "video",
+			SourceURL:  videoURL,
+			Episodes: []*bilibili.Episode{
+				{
+					Attribute:   bilibili.AttrVideo | bilibili.AttrNormal,
+					BVID:        "BV1SpaceVid01",
+					CID:         100,
+					Title:       "空间视频一",
+					Number:      "1",
+					Duration:    180,
+					Uploader:    "测试UP",
+					UploaderUID: 946974,
+				},
+			},
+		}, nil
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+
+	// Space browse page displays videos without any download or selection UI.
+	for _, want := range []string{"空间视频一", "空间课程二"} {
+		if !tr.HasText(want) {
+			t.Fatalf("expected %q visible on space browse page, got texts: %v", want, tr.Texts())
+		}
+	}
+	for _, forbidden := range []string{"点击任意视频进入详情页下载", "开始下载", "下载内容", "全选", "反选", "选未下载", "清空勾选", "按单视频命名"} {
+		if tr.HasText(forbidden) {
+			t.Fatalf("expected %q hidden on space browse page, got texts: %v", forbidden, tr.Texts())
+		}
+	}
+
+	// Clicking a video row opens its detail page with full download controls.
+	if err := tr.Click("空间视频一"); err != nil {
+		t.Fatalf("click 空间视频一: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == videoURL })
+	tr.Frame()
+
+	if gotURL != videoURL || gotPage != 1 {
+		t.Fatalf("parseFn called with (%q, %d), want (%q, 1)", gotURL, gotPage, videoURL)
+	}
+	if a.parseResult.ParserType != "video" {
+		t.Fatalf("expected ParserType=video, got %q", a.parseResult.ParserType)
+	}
+	if len(a.parseNavStack) != 1 {
+		t.Fatalf("expected parseNavStack len 1, got %d", len(a.parseNavStack))
+	}
+	if !tr.HasText("来自：测试UP") {
+		t.Fatalf("expected breadcrumb 来自：测试UP on video detail page, got texts: %v", tr.Texts())
+	}
+	for _, want := range []string{"开始下载", "下载内容", "全选"} {
+		if !tr.HasText(want) {
+			t.Fatalf("expected %q visible on video detail page, got texts: %v", want, tr.Texts())
+		}
+	}
+	for _, e := range a.store.ListDirectParseHistory() {
+		if e.URL == videoURL {
+			t.Fatalf("expected video opened from space excluded from direct parse history")
+		}
+	}
+
+	// Clicking 返回 navigates back to the browse-only space page.
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回: %v", err)
+	}
+	if a.parseResult == nil || a.parseResult.ParserType != "space" {
+		t.Fatalf("expected returned to space page, got %+v", a.parseResult)
+	}
+	if len(a.parseNavStack) != 0 {
+		t.Fatalf("expected parseNavStack empty, got %d", len(a.parseNavStack))
+	}
+	if tr.HasText("开始下载") {
+		t.Fatalf("expected 开始下载 hidden after returning to space browse page")
+	}
+}
+
+func TestTaskParseURL(t *testing.T) {
+	tests := []struct {
+		name string
+		task *download.Task
+		want string
+	}{
+		{
+			name: "nil task",
+			task: nil,
+			want: "",
+		},
+		{
+			name: "nil episode",
+			task: &download.Task{ID: "legacy-1", Title: "无元数据"},
+			want: "",
+		},
+		{
+			name: "multi-part video strips page query",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrVideo | bilibili.AttrPart,
+					BVID:      "BV1RA2jzMEUy",
+					URL:       "https://www.bilibili.com/video/BV1RA2jzMEUy?p=2",
+				},
+			},
+			want: "https://www.bilibili.com/video/BV1RA2jzMEUy",
+		},
+		{
+			name: "aid-only video converts to canonical bvid url",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrVideo | bilibili.AttrNormal,
+					AID:       170001,
+				},
+			},
+			want: "https://www.bilibili.com/video/" + bilibili.AidToBvid(170001),
+		},
+		{
+			name: "bangumi prefers season url over bvid",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrBangumi,
+					BVID:      "BV1BangumiEp1",
+					SeasonID:  12345,
+					EPID:      67890,
+					URL:       "https://www.bilibili.com/bangumi/play/ep67890",
+				},
+			},
+			want: "https://www.bilibili.com/bangumi/play/ss12345",
+		},
+		{
+			name: "bangumi falls back to epid",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrBangumi,
+					EPID:      67890,
+				},
+			},
+			want: "https://www.bilibili.com/bangumi/play/ep67890",
+		},
+		{
+			name: "cheese prefers season url",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrCheese,
+					SeasonID:  4321,
+					EPID:      999,
+					URL:       "https://www.bilibili.com/cheese/play/ep999",
+				},
+			},
+			want: "https://www.bilibili.com/cheese/play/ss4321",
+		},
+		{
+			name: "cheese without season uses ep url",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrCheese,
+					EPID:      999,
+					URL:       "https://www.bilibili.com/cheese/play/ep999",
+				},
+			},
+			want: "https://www.bilibili.com/cheese/play/ep999",
+		},
+		{
+			name: "lesson builds mall play url from ids",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrLesson,
+					CourseID:  10,
+					LessonID:  20,
+					ItemID:    30,
+				},
+			},
+			want: "https://mall.bilibili.com/lesson/play?courseId=10&lessonId=20&itemId=30",
+		},
+		{
+			name: "audio builds au url from sid",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrAudio,
+					SID:       5566,
+				},
+			},
+			want: "https://www.bilibili.com/audio/au5566",
+		},
+		{
+			name: "protocol-relative fallback url normalized",
+			task: &download.Task{
+				Episode: &bilibili.Episode{
+					URL: "//www.bilibili.com/video/BV1Fallback01",
+				},
+			},
+			want: "https://www.bilibili.com/video/BV1Fallback01",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := taskParseURL(tc.task); got != tc.want {
+				t.Fatalf("taskParseURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	grp := &taskGroup{
+		Key:  "bvid:BV1RA2jzMEUy",
+		BVID: "BV1RA2jzMEUy",
+		Tasks: []download.Task{
+			{
+				Episode: &bilibili.Episode{
+					Attribute: bilibili.AttrVideo | bilibili.AttrPart,
+					BVID:      "BV1RA2jzMEUy",
+					URL:       "https://www.bilibili.com/video/BV1RA2jzMEUy?p=1",
+				},
+			},
+		},
+	}
+	if got := taskGroupParseURL(grp); got != "https://www.bilibili.com/video/BV1RA2jzMEUy" {
+		t.Fatalf("taskGroupParseURL() = %q, want canonical video URL", got)
+	}
+}
+
+func TestCompletedPageOpenParseAndReturn(t *testing.T) {
+	dir := t.TempDir()
+	subFile := filepath.Join(dir, "single.字幕.zh-CN.srt")
+	_ = os.WriteFile(subFile, []byte("1\n00:00:01,000 --> 00:00:03,000\n单P字幕内容\n"), 0o644)
+
+	cfg := config.Load(dir)
+	cfg.DownloadPath = dir
+	cfg.ProxyMode = config.ProxyDisabled
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_ = st.SaveTasks("completed.json", []*download.Task{
+		{
+			ID: "mp-1", Title: "P1 线性回归", Status: download.StatusCompleted,
+			Progress: 100, TotalSize: 40 << 20, DownloadDir: dir, BaseName: "p1",
+			Episode: &bilibili.Episode{
+				Attribute:   bilibili.AttrVideo | bilibili.AttrPart,
+				BVID:        "BV1RA2jzMEUy",
+				CID:         101,
+				PartNumber:  1,
+				Number:      "1",
+				Title:       "P1 线性回归",
+				ParentTitle: "机器学习零基础入门",
+				Uploader:    "沉潜UP",
+				UploaderUID: 946974,
+				URL:         "https://www.bilibili.com/video/BV1RA2jzMEUy?p=1",
+			},
+		},
+		{
+			ID: "mp-2", Title: "P2 神经网络", Status: download.StatusCompleted,
+			Progress: 100, TotalSize: 50 << 20, DownloadDir: dir, BaseName: "p2",
+			Episode: &bilibili.Episode{
+				Attribute:   bilibili.AttrVideo | bilibili.AttrPart,
+				BVID:        "BV1RA2jzMEUy",
+				CID:         102,
+				PartNumber:  2,
+				Number:      "2",
+				Title:       "P2 神经网络",
+				ParentTitle: "机器学习零基础入门",
+				Uploader:    "沉潜UP",
+				UploaderUID: 946974,
+				URL:         "https://www.bilibili.com/video/BV1RA2jzMEUy?p=2",
+			},
+		},
+		{
+			ID: "single-1", Title: "单P教程视频", Status: download.StatusCompleted,
+			Progress: 100, TotalSize: 30 << 20, DownloadDir: dir, BaseName: "single", OutputPath: subFile,
+			Episode: &bilibili.Episode{
+				Attribute: bilibili.AttrVideo | bilibili.AttrNormal,
+				BVID:      "BV1SingleVid1",
+				CID:       201,
+				Title:     "单P教程视频",
+				Uploader:  "讲师UP",
+				URL:       "https://www.bilibili.com/video/BV1SingleVid1",
+			},
+			DownloadedSubtitles: []additional.SubtitleTrackInfo{
+				{File: subFile, Title: "中文（中国）", Language: "chi", Kind: "subtitle"},
+			},
+		},
+		{
+			ID: "legacy-1", Title: "无链接旧任务", Status: download.StatusCompleted,
+			Progress: 100, TotalSize: 10 << 20, DownloadDir: dir, BaseName: "legacy",
+		},
+	})
+
+	a := newApp(cfg, bilibili.NewClient(cfg), st)
+	t.Cleanup(func() { a.dm.Shutdown() })
+	a.page = pageCompleted
+
+	posted := make(chan func(), 16)
+	a.postFn = func(fn func()) {
+		posted <- fn
+	}
+	drainUntil := func(done func() bool) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for !done() {
+			select {
+			case fn := <-posted:
+				fn()
+			case <-timeout:
+				t.Fatalf("timed out waiting for posted callback condition")
+			}
+		}
+	}
+
+	const (
+		multiURL  = "https://www.bilibili.com/video/BV1RA2jzMEUy"
+		singleURL = "https://www.bilibili.com/video/BV1SingleVid1"
+		spaceURL  = "https://space.bilibili.com/946974"
+	)
+	var parsedURLs []string
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		parsedURLs = append(parsedURLs, rawURL)
+		switch rawURL {
+		case multiURL:
+			return &bilibili.ParseResult{
+				Title:      "机器学习零基础入门",
+				Category:   "分P视频",
+				ParserType: "video",
+				SourceURL:  multiURL,
+				Episodes: []*bilibili.Episode{
+					{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1RA2jzMEUy", CID: 101, PartNumber: 1, Number: "1", Title: "P1 线性回归", Uploader: "沉潜UP", UploaderUID: 946974, Duration: 300},
+					{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1RA2jzMEUy", CID: 102, PartNumber: 2, Number: "2", Title: "P2 神经网络", Uploader: "沉潜UP", UploaderUID: 946974, Duration: 420},
+					{Attribute: bilibili.AttrVideo | bilibili.AttrPart, BVID: "BV1RA2jzMEUy", CID: 103, PartNumber: 3, Number: "3", Title: "P3 Transformer 详解", Uploader: "沉潜UP", UploaderUID: 946974, Duration: 540},
+				},
+			}, nil
+		case singleURL:
+			return &bilibili.ParseResult{
+				Title:      "单P教程视频",
+				Category:   "投稿视频",
+				ParserType: "video",
+				SourceURL:  singleURL,
+				Episodes: []*bilibili.Episode{
+					{Attribute: bilibili.AttrVideo | bilibili.AttrNormal, BVID: "BV1SingleVid1", CID: 201, Number: "1", Title: "单P教程视频", Uploader: "讲师UP", Duration: 200},
+				},
+			}, nil
+		case spaceURL:
+			return &bilibili.ParseResult{
+				Title:      "沉潜UP 的投稿空间",
+				Category:   "UP主空间",
+				ParserType: "space",
+				SourceURL:  spaceURL,
+				Episodes: []*bilibili.Episode{
+					{Attribute: bilibili.AttrVideo | bilibili.AttrSpace | bilibili.AttrNeedParse, BVID: "BV1OtherVid01", Title: "UP 的其他视频", Uploader: "沉潜UP", SpaceOwner: "沉潜UP", Duration: 180},
+				},
+			}, nil
+		default:
+			t.Errorf("unexpected parse URL: %q", rawURL)
+			return nil, context.Canceled
+		}
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+
+	// Completed group and standalone task show 进入解析 buttons; legacy task without Episode omits it.
+	if _, ok := tr.Find("进入解析：机器学习零基础入门"); !ok {
+		t.Fatalf("expected 进入解析 button on completed multi-P group card")
+	}
+	if _, ok := tr.Find("进入解析：单P教程视频"); !ok {
+		t.Fatalf("expected 进入解析 button on completed standalone card")
+	}
+	if _, ok := tr.Find("进入解析：无链接旧任务"); ok {
+		t.Fatalf("expected no 进入解析 button on completed task without Episode metadata")
+	}
+
+	// 1. Open parse preview from completed multi-P group card.
+	if err := tr.Click("进入解析：机器学习零基础入门"); err != nil {
+		t.Fatalf("click 进入解析 on multi-P group: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == multiURL })
+	tr.Frame()
+
+	if a.page != pageParse {
+		t.Fatalf("page = %v, want pageParse", a.page)
+	}
+	if !tr.HasText("P3 Transformer 详解") {
+		t.Fatalf("expected remaining part P3 visible in parse preview, got texts: %v", tr.Texts())
+	}
+	if !tr.HasText("来自：已完成") {
+		t.Fatalf("expected 来自：已完成 breadcrumb on parse preview opened from Completed, got texts: %v", tr.Texts())
+	}
+	if !tr.HasText("开始下载") {
+		t.Fatalf("expected download controls visible in parse preview")
+	}
+	// Indirect parse from Completed must NOT pollute Parse Home's direct copy-paste history.
+	if direct := a.store.ListDirectParseHistory(); len(direct) != 0 {
+		t.Fatalf("expected completed->parse excluded from direct parse history, got %+v", direct)
+	}
+
+	// 2. Navigate deeper into UP主 space, then click 返回 twice to return to video and then back to Completed.
+	if err := tr.Click("UP: 沉潜UP"); err != nil {
+		t.Fatalf("click UP: 沉潜UP: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == spaceURL })
+	tr.Frame()
+
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from space: %v", err)
+	}
+	if a.page != pageParse || a.parseResult == nil || a.parseResult.SourceURL != multiURL {
+		t.Fatalf("expected first 返回 to restore video preview, got page=%v res=%+v", a.page, a.parseResult)
+	}
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from video to completed: %v", err)
+	}
+	if a.page != pageCompleted {
+		t.Fatalf("expected second 返回 to return to pageCompleted, got %v", a.page)
+	}
+	if a.parseResult != nil {
+		t.Fatalf("expected parseResult cleared after returning to Completed")
+	}
+
+	// 3. Open parse preview from standalone completed card and return to Completed.
+	if err := tr.Click("进入解析：单P教程视频"); err != nil {
+		t.Fatalf("click 进入解析 on standalone completed card: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil && a.parseResult.SourceURL == singleURL })
+	tr.Frame()
+
+	if a.page != pageParse || !tr.HasText("来自：已完成") {
+		t.Fatalf("expected standalone parse preview with 来自：已完成 breadcrumb")
+	}
+	if err := tr.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from standalone preview: %v", err)
+	}
+	if a.page != pageCompleted {
+		t.Fatalf("expected 返回 from standalone preview to return to pageCompleted, got %v", a.page)
+	}
+
+	// 4. Clicking the standalone completed card title still opens the Subtitle Viewer.
+	if err := tr.Click("单P教程视频"); err != nil {
+		t.Fatalf("click standalone completed card title for subtitles: %v", err)
+	}
+	if !a.subViewer.open || !tr.HasText("单P字幕内容") {
+		t.Fatalf("expected clicking standalone completed card title to still open subtitle viewer")
+	}
+
+	wantParsed := []string{multiURL, spaceURL, singleURL}
+	if len(parsedURLs) != len(wantParsed) {
+		t.Fatalf("parsedURLs = %v, want %v", parsedURLs, wantParsed)
+	}
+	for i := range wantParsed {
+		if parsedURLs[i] != wantParsed[i] {
+			t.Fatalf("parsedURLs[%d] = %q, want %q", i, parsedURLs[i], wantParsed[i])
+		}
+	}
+}
+
+func TestParsePreviewNoDefaultSelectionAndDynamicDockUpdate(t *testing.T) {
+	a := newTestApp(t)
+	a.dlOpts.Types = download.TypeVideo | download.TypeAudio
+
+	const videoURL = "https://www.bilibili.com/video/BV1NoAutoSel"
+	ep1 := &bilibili.Episode{
+		Attribute:   bilibili.AttrVideo | bilibili.AttrPart,
+		BVID:        "BV1NoAutoSel",
+		CID:         101,
+		PartNumber:  1,
+		Number:      "1",
+		Title:       "P1 标题",
+		ParentTitle: "无默认勾选测试视频",
+		Duration:    120,
+		Uploader:    "测试UP",
+	}
+	ep2 := &bilibili.Episode{
+		Attribute:   bilibili.AttrVideo | bilibili.AttrPart,
+		BVID:        "BV1NoAutoSel",
+		CID:         102,
+		PartNumber:  2,
+		Number:      "2",
+		Title:       "P2 标题",
+		ParentTitle: "无默认勾选测试视频",
+		Duration:    240,
+		Uploader:    "测试UP",
+	}
+
+	posted := make(chan func(), 16)
+	a.postFn = func(fn func()) { posted <- fn }
+	drainUntil := func(done func() bool) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for !done() {
+			select {
+			case fn := <-posted:
+				fn()
+			case <-timeout:
+				t.Fatalf("timed out waiting for posted callback condition")
+			}
+		}
+	}
+
+	a.parseFn = func(_ context.Context, rawURL string, page int) (*bilibili.ParseResult, error) {
+		return &bilibili.ParseResult{
+			Title:        "无默认勾选测试视频",
+			Category:     "分P视频",
+			ParserType:   "video",
+			SourceURL:    videoURL,
+			HighlightIdx: 1,
+			Episodes:     []*bilibili.Episode{ep1, ep2},
+		}, nil
+	}
+
+	previewCalls := 0
+	a.previewFn = func(_ context.Context, ep *bilibili.Episode, opts download.TaskOptions) (*bilibili.PlayInfo, *bilibili.ResolvedSelection, error) {
+		previewCalls++
+		if ep.CID == 101 {
+			vs := &bilibili.VideoStream{QualityID: bilibili.VideoQuality1080P, CodecID: bilibili.VideoCodecAVC, Width: 1920, Height: 1080, FrameRate: "30", Size: 10 << 20}
+			as := &bilibili.AudioStream{QualityID: bilibili.AudioQuality192K, Size: 2 << 20}
+			return &bilibili.PlayInfo{
+				MediaType:          bilibili.MediaDASH,
+				AvailableQualities: []int{bilibili.VideoQuality1080P},
+				VideoStreams:       map[int]map[int]*bilibili.VideoStream{bilibili.VideoQuality1080P: {bilibili.VideoCodecAVC: vs}},
+				AudioStreams:       map[int]*bilibili.AudioStream{bilibili.AudioQuality192K: as},
+				AudioOrder:         []int{bilibili.AudioQuality192K},
+			}, &bilibili.ResolvedSelection{
+				MediaType:          bilibili.MediaDASH,
+				ActualQualityID:    bilibili.VideoQuality1080P,
+				ActualCodecID:      bilibili.VideoCodecAVC,
+				ActualAudioID:      bilibili.AudioQuality192K,
+				Video:              vs,
+				Audio:              as,
+				EstimatedVideoSize: 10 << 20,
+				EstimatedAudioSize: 2 << 20,
+			}, nil
+		}
+		vs := &bilibili.VideoStream{QualityID: bilibili.VideoQuality4K, CodecID: bilibili.VideoCodecHEVC, Width: 3840, Height: 2160, FrameRate: "60", Size: 50 << 20}
+		as := &bilibili.AudioStream{QualityID: bilibili.AudioQualityHiRes, Size: 5 << 20}
+		return &bilibili.PlayInfo{
+			MediaType:          bilibili.MediaDASH,
+			AvailableQualities: []int{bilibili.VideoQuality4K},
+			VideoStreams:       map[int]map[int]*bilibili.VideoStream{bilibili.VideoQuality4K: {bilibili.VideoCodecHEVC: vs}},
+			AudioStreams:       map[int]*bilibili.AudioStream{bilibili.AudioQualityHiRes: as},
+			AudioOrder:         []int{bilibili.AudioQualityHiRes},
+		}, &bilibili.ResolvedSelection{
+			MediaType:          bilibili.MediaDASH,
+			ActualQualityID:    bilibili.VideoQuality4K,
+			ActualCodecID:      bilibili.VideoCodecHEVC,
+			ActualAudioID:      bilibili.AudioQualityHiRes,
+			Video:              vs,
+			Audio:              as,
+			EstimatedVideoSize: 50 << 20,
+			EstimatedAudioSize: 5 << 20,
+		}, nil
+	}
+
+	a.urlInput = videoURL
+	tr := ui.NewTester(a.view, 1220, 800)
+	if err := tr.Click("解析"); err != nil {
+		t.Fatalf("click 解析: %v", err)
+	}
+	drainUntil(func() bool { return !a.parsing && a.parseResult != nil })
+	tr.Frame()
+
+	// Entry: nothing checked, no stream preview call, no per-row 预览流 button.
+	if ep1.Selected || ep2.Selected {
+		t.Fatalf("expected no episode auto-selected on entry, got ep1=%v ep2=%v", ep1.Selected, ep2.Selected)
+	}
+	if previewCalls != 0 {
+		t.Fatalf("expected previewCalls=0 on entry, got %d", previewCalls)
+	}
+	if tr.HasText("预览流") {
+		t.Fatalf("expected per-row 预览流 button removed")
+	}
+	if !tr.HasText("开始下载 (0)") {
+		t.Fatalf("expected 开始下载 (0) on entry, got texts: %v", tr.Texts())
+	}
+	if !tr.HasText("请勾选需要下载的视频条目以查看媒体流与预估大小") {
+		t.Fatalf("expected empty-selection prompt on entry, got texts: %v", tr.Texts())
+	}
+
+	// Check P1 -> probes P1 and shows 1080P / 12.00 MB.
+	if err := tr.Click("勾选：P1 标题"); err != nil {
+		t.Fatalf("click 勾选：P1 标题: %v", err)
+	}
+	drainUntil(func() bool { return !a.previewLoading && a.previewEp == ep1 && a.previewSel != nil })
+	tr.Frame()
+	if previewCalls != 1 {
+		t.Fatalf("previewCalls = %d, want 1", previewCalls)
+	}
+	if !tr.HasText("开始下载 (1)") || !tr.HasText("约 12.00 MB") || !hasTextContaining(tr.Texts(), "1080P") {
+		t.Fatalf("expected P1 preview info in dock, got texts: %v", tr.Texts())
+	}
+
+	// Check P2 -> probes P2 and shows aggregated 67.00 MB for 2 selected items.
+	if err := tr.Click("勾选：P2 标题"); err != nil {
+		t.Fatalf("click 勾选：P2 标题: %v", err)
+	}
+	drainUntil(func() bool { return !a.previewLoading && a.previewEp == ep2 && a.previewSel != nil })
+	tr.Frame()
+	if previewCalls != 2 {
+		t.Fatalf("previewCalls = %d, want 2", previewCalls)
+	}
+	if !tr.HasText("开始下载 (2)") || !tr.HasText("已选 2 项 · 总时长 06:00") || !tr.HasText("合计约 67.00 MB") || !hasTextContaining(tr.Texts(), "4K") {
+		t.Fatalf("expected aggregated P1+P2 preview info in dock, got texts: %v", tr.Texts())
+	}
+
+	// Uncheck 视频 -> audio only (2MB + 5MB = 7.00 MB).
+	if err := tr.Click("视频"); err != nil {
+		t.Fatalf("uncheck 视频: %v", err)
+	}
+	if !tr.HasText("合计约 7.00 MB") || hasTextContaining(tr.Texts(), "视频 4K") {
+		t.Fatalf("expected audio-only dock update, got texts: %v", tr.Texts())
+	}
+
+	// Uncheck 音频 and check 字幕 -> extra-only message.
+	if err := tr.Click("音频"); err != nil {
+		t.Fatalf("uncheck 音频: %v", err)
+	}
+	if err := tr.Click("字幕"); err != nil {
+		t.Fatalf("check 字幕: %v", err)
+	}
+	if !tr.HasText("仅下载附加内容：字幕") {
+		t.Fatalf("expected extra-only summary in dock, got texts: %v", tr.Texts())
+	}
+
+	// Re-enable 视频 & 音频, uncheck P2 -> cache hit reverts to P1 with no extra preview call.
+	if err := tr.Click("视频"); err != nil {
+		t.Fatalf("re-check 视频: %v", err)
+	}
+	if err := tr.Click("音频"); err != nil {
+		t.Fatalf("re-check 音频: %v", err)
+	}
+	if err := tr.Click("勾选：P2 标题"); err != nil {
+		t.Fatalf("uncheck P2: %v", err)
+	}
+	if previewCalls != 2 {
+		t.Fatalf("expected cache hit when reverting to P1, got previewCalls=%d", previewCalls)
+	}
+	if a.previewEp != ep1 || !tr.HasText("开始下载 (1)") || !tr.HasText("约 12.00 MB") || !hasTextContaining(tr.Texts(), "1080P") {
+		t.Fatalf("expected dock reverted to P1 info, got texts: %v", tr.Texts())
+	}
+
+	// Clear selection -> resets dock cleanly.
+	if err := tr.Click("清空勾选"); err != nil {
+		t.Fatalf("click 清空勾选: %v", err)
+	}
+	if !tr.HasText("开始下载 (0)") || !tr.HasText("请勾选需要下载的视频条目以查看媒体流与预估大小") {
+		t.Fatalf("expected dock reset after 清空勾选, got texts: %v", tr.Texts())
+	}
+}
+
+func TestEpisodeContextMenuCopyAndPreviewDialog(t *testing.T) {
+	a := newTestApp(t)
+	ep1 := &bilibili.Episode{
+		Attribute:   bilibili.AttrVideo | bilibili.AttrPart,
+		BVID:        "BV1CtxMenu01",
+		CID:         201,
+		PartNumber:  1,
+		Number:      "1",
+		Title:       "P1 线性回归",
+		ParentTitle: "机器学习合集",
+		Duration:    300,
+		Uploader:    "沉潜UP",
+	}
+	ep2 := &bilibili.Episode{
+		Attribute:   bilibili.AttrVideo | bilibili.AttrPart,
+		BVID:        "BV1CtxMenu01",
+		CID:         202,
+		PartNumber:  2,
+		Number:      "2",
+		Title:       "P2 神经网络",
+		ParentTitle: "机器学习合集",
+		Duration:    420,
+		Uploader:    "沉潜UP",
+		URL:         "https://www.bilibili.com/video/BV1CtxMenu01?p=2",
+	}
+	a.parseResult = &bilibili.ParseResult{
+		Title:      "机器学习合集",
+		Category:   "分P视频",
+		ParserType: "video",
+		SourceURL:  "https://www.bilibili.com/video/BV1CtxMenu01",
+		Episodes:   []*bilibili.Episode{ep1, ep2},
+	}
+
+	posted := make(chan func(), 8)
+	a.postFn = func(fn func()) { posted <- fn }
+	a.previewFn = func(_ context.Context, ep *bilibili.Episode, opts download.TaskOptions) (*bilibili.PlayInfo, *bilibili.ResolvedSelection, error) {
+		vs4k := &bilibili.VideoStream{QualityID: bilibili.VideoQuality4K, CodecID: bilibili.VideoCodecHEVC, Width: 3840, Height: 2160, FrameRate: "60", Bandwidth: 8_000_000, Size: 80 << 20}
+		vs1080 := &bilibili.VideoStream{QualityID: bilibili.VideoQuality1080P, CodecID: bilibili.VideoCodecAVC, Width: 1920, Height: 1080, FrameRate: "30", Bandwidth: 3_000_000, Size: 30 << 20}
+		asHiRes := &bilibili.AudioStream{QualityID: bilibili.AudioQualityHiRes, Codecs: "fLaC", Bandwidth: 900_000, Size: 12 << 20}
+		as192 := &bilibili.AudioStream{QualityID: bilibili.AudioQuality192K, Codecs: "mp4a.40.2", Bandwidth: 192_000, Size: 4 << 20}
+		return &bilibili.PlayInfo{
+			MediaType:          bilibili.MediaDASH,
+			AvailableQualities: []int{bilibili.VideoQuality4K, bilibili.VideoQuality1080P},
+			VideoStreams: map[int]map[int]*bilibili.VideoStream{
+				bilibili.VideoQuality4K:    {bilibili.VideoCodecHEVC: vs4k},
+				bilibili.VideoQuality1080P: {bilibili.VideoCodecAVC: vs1080},
+			},
+			AudioStreams: map[int]*bilibili.AudioStream{
+				bilibili.AudioQualityHiRes: asHiRes,
+				bilibili.AudioQuality192K:  as192,
+			},
+			AudioOrder: []int{bilibili.AudioQualityHiRes, bilibili.AudioQuality192K},
+		}, &bilibili.ResolvedSelection{
+			MediaType:          bilibili.MediaDASH,
+			ActualQualityID:    bilibili.VideoQuality4K,
+			ActualCodecID:      bilibili.VideoCodecHEVC,
+			ActualAudioID:      bilibili.AudioQualityHiRes,
+			Video:              vs4k,
+			Audio:              asHiRes,
+			EstimatedVideoSize: 80 << 20,
+			EstimatedAudioSize: 12 << 20,
+		}, nil
+	}
+
+	tr := ui.NewTester(a.view, 1220, 800)
+	if tr.HasText("预览流") {
+		t.Fatalf("expected 预览流 button removed")
+	}
+
+	// Right-click menu items: 预览, 复制名称.
+	if err := tr.RightClick("P2 神经网络"); err != nil {
+		t.Fatalf("right-click P2 神经网络: %v", err)
+	}
+	menu := tr.Menu()
+	if len(menu) != 2 || menu[0] != "预览" || menu[1] != "复制名称" {
+		t.Fatalf("context menu = %v, want [预览 复制名称]", menu)
+	}
+	if err := tr.ChooseMenuItem("复制名称"); err != nil {
+		t.Fatalf("choose 复制名称: %v", err)
+	}
+	if got := tr.Clipboard(); got != "P2 神经网络" {
+		t.Fatalf("clipboard = %q, want %q", got, "P2 神经网络")
+	}
+
+	// Open preview dialog via right-click menu.
+	if err := tr.RightClick("P2 神经网络"); err != nil {
+		t.Fatalf("right-click P2 神经网络 (2): %v", err)
+	}
+	if err := tr.ChooseMenuItem("预览"); err != nil {
+		t.Fatalf("choose 预览: %v", err)
+	}
+	timeout := time.After(2 * time.Second)
+	for a.epPreviewDlg.loading || a.epPreviewDlg.sel == nil {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-timeout:
+			t.Fatalf("timed out waiting for episode preview dialog data")
+		}
+	}
+	tr.Frame()
+
+	if !a.epPreviewDlg.open {
+		t.Fatalf("expected episode preview dialog open")
+	}
+	for _, want := range []string{"BV1CtxMenu01", "CID 202", "DASH", "4K 超清", "1080P 高清", "Hi-Res 无损", "192K 高品质", "预估合计：92.00 MB"} {
+		if !hasTextContaining(tr.Texts(), want) {
+			t.Fatalf("expected %q in preview dialog, got texts: %v", want, tr.Texts())
+		}
+	}
+
+	if err := tr.Click("关闭"); err != nil {
+		t.Fatalf("click 关闭: %v", err)
+	}
+	if a.epPreviewDlg.open {
+		t.Fatalf("expected episode preview dialog closed after clicking 关闭")
+	}
+}
+
+func TestHeroVideoDescriptionFoldExpandAndCopy(t *testing.T) {
+	// 1. Short description: shows copy button, omits fold/expand toggle.
+	a := newTestApp(t)
+	shortDesc := "简短的视频介绍内容。"
+	a.parseResult = &bilibili.ParseResult{
+		Title:      "短简介视频",
+		Category:   "投稿视频",
+		ParserType: "video",
+		SourceURL:  "https://www.bilibili.com/video/BV1ShortDesc",
+		Episodes: []*bilibili.Episode{
+			{Attribute: bilibili.AttrVideo | bilibili.AttrNormal, BVID: "BV1ShortDesc", CID: 1, Number: "1", Title: "短简介视频", Description: shortDesc},
+		},
+	}
+	tr := ui.NewTester(a.view, 1220, 800)
+	if !tr.HasText("视频简介") || !tr.HasText("复制简介") || !tr.HasText(shortDesc) {
+		t.Fatalf("expected short description and copy button visible, got texts: %v", tr.Texts())
+	}
+	if tr.HasText("展开全部") {
+		t.Fatalf("expected no 展开全部 button for short description")
+	}
+	if err := tr.Click("复制简介"); err != nil {
+		t.Fatalf("click 复制简介 (short): %v", err)
+	}
+	if got := tr.Clipboard(); got != shortDesc {
+		t.Fatalf("clipboard = %q, want %q", got, shortDesc)
+	}
+
+	// 2. Long multi-line description: collapsible toggle & full copy.
+	longDesc := "第一行简介说明内容\n第二行简介说明内容\n第三行简介说明内容\n第四行简介说明内容\n第五行简介说明内容"
+	a.parseResult = &bilibili.ParseResult{
+		Title:      "长简介视频",
+		Category:   "投稿视频",
+		ParserType: "video",
+		SourceURL:  "https://www.bilibili.com/video/BV1LongDesc",
+		Episodes: []*bilibili.Episode{
+			{Attribute: bilibili.AttrVideo | bilibili.AttrNormal, BVID: "BV1LongDesc", CID: 2, Number: "1", Title: "长简介视频", Description: longDesc},
+		},
+	}
+	tr.Frame()
+	if !tr.HasText("展开全部") {
+		t.Fatalf("expected 展开全部 button for long description, got texts: %v", tr.Texts())
+	}
+	if err := tr.Click("展开全部"); err != nil {
+		t.Fatalf("click 展开全部: %v", err)
+	}
+	if !a.parseDescExpanded || !tr.HasText("收起简介") {
+		t.Fatalf("expected description expanded with 收起简介 toggle")
+	}
+	if err := tr.Click("收起简介"); err != nil {
+		t.Fatalf("click 收起简介: %v", err)
+	}
+	if a.parseDescExpanded || !tr.HasText("展开全部") {
+		t.Fatalf("expected description collapsed with 展开全部 toggle")
+	}
+	if err := tr.Click("复制简介"); err != nil {
+		t.Fatalf("click 复制简介 (long): %v", err)
+	}
+	if got := tr.Clipboard(); got != longDesc {
+		t.Fatalf("clipboard = %q, want %q", got, longDesc)
+	}
+
+	// 3. Placeholder "-" description hides the section.
+	tr.Advance(5 * time.Second)
+	a.parseResult = &bilibili.ParseResult{
+		Title:      "无简介视频",
+		Category:   "投稿视频",
+		ParserType: "video",
+		SourceURL:  "https://www.bilibili.com/video/BV1NoDesc",
+		Episodes: []*bilibili.Episode{
+			{Attribute: bilibili.AttrVideo | bilibili.AttrNormal, BVID: "BV1NoDesc", CID: 3, Number: "1", Title: "无简介视频", Description: "-"},
+		},
+	}
+	tr.Frame()
+	if tr.HasText("视频简介") || tr.HasText("复制简介") {
+		t.Fatalf("expected 视频简介 hidden for placeholder '-' description, got texts: %v", tr.Texts())
+	}
+}
+
+func hasTextContaining(texts []string, needle string) bool {
+	for _, s := range texts {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
 }

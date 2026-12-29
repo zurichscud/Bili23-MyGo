@@ -82,6 +82,34 @@ type cachedSubDiscovery struct {
 	tracks []additional.SubtitleTrackInfo
 }
 
+type parseNavSnapshot struct {
+	urlInput          string
+	parseResult       *bilibili.ParseResult
+	parseFilter       string
+	parseScroll       ui.ScrollState
+	parseDescExpanded bool
+	previewEp         *bilibili.Episode
+	previewPlayInfo   *bilibili.PlayInfo
+	previewSel        *bilibili.ResolvedSelection
+	previewErr        string
+}
+
+type previewCacheEntry struct {
+	playInfo *bilibili.PlayInfo
+	sel      *bilibili.ResolvedSelection
+}
+
+type episodePreviewDialogState struct {
+	open     bool
+	gen      int
+	ep       *bilibili.Episode
+	loading  bool
+	err      string
+	playInfo *bilibili.PlayInfo
+	sel      *bilibili.ResolvedSelection
+	scroll   ui.ScrollState
+}
+
 type subtitleViewerState struct {
 	open      bool
 	title     string
@@ -120,8 +148,14 @@ type App struct {
 	parsing           bool
 	parseErr          string
 	parseResult       *bilibili.ParseResult
+	parseNavStack     []parseNavSnapshot
+	parseReturnPage   pageKind
+	parseStatusText   string
+	parseFn           func(ctx context.Context, rawURL string, page int) (*bilibili.ParseResult, error)
+	postFn            func(fn func())
 	parseFilter       string
 	parseScroll       ui.ScrollState
+	parseDescExpanded bool
 	parseHomeScroll   ui.ScrollState
 	parseHistSearch   string
 	parseHistCategory string
@@ -131,6 +165,9 @@ type App struct {
 	previewPlayInfo   *bilibili.PlayInfo
 	previewSel        *bilibili.ResolvedSelection
 	previewGen        int
+	previewCache      map[string]previewCacheEntry
+	previewFn         func(ctx context.Context, ep *bilibili.Episode, opts download.TaskOptions) (*bilibili.PlayInfo, *bilibili.ResolvedSelection, error)
+	epPreviewDlg      episodePreviewDialogState
 	dlOpts            download.TaskOptions
 	batch             batchDialogState
 	dupDialog         dupDialogState
@@ -256,6 +293,7 @@ func newApp(cfg *config.Config, client *bilibili.Client, st *store.Store) *App {
 		store:           st,
 		page:            pageParse,
 		dlOpts:          download.OptionsFromConfig(snap),
+		previewCache:    map[string]previewCacheEntry{},
 		dlGroupOpen:     map[string]bool{},
 		compGroupOpen:   map[string]bool{},
 		subCache:        map[string]cachedSubDiscovery{},
@@ -282,6 +320,10 @@ func newApp(cfg *config.Config, client *bilibili.Client, st *store.Store) *App {
 }
 
 func (a *App) post(fn func()) {
+	if a.postFn != nil {
+		a.postFn(fn)
+		return
+	}
 	if a.win == nil {
 		return
 	}
@@ -405,7 +447,7 @@ func (a *App) setMenu() {
 	appMenu := []*mygo.MenuItem{
 		{Role: mygo.RoleAbout, Label: "关于 " + name},
 		mygo.Separator(),
-		{Label: "偏好设置…", Accelerator: "CmdOrCtrl+,", Click: run(func() { a.page = pageSettings })},
+		{Label: "偏好设置…", Accelerator: "CmdOrCtrl+,", Click: run(func() { a.closeSubtitleViewer(); a.page = pageSettings })},
 		mygo.Separator(),
 	}
 	if runtime.GOOS == "darwin" {
@@ -430,7 +472,7 @@ func (a *App) setMenu() {
 			{Role: mygo.RoleSelectAll, Label: "全选"},
 		}},
 		{Label: "操作", Submenu: []*mygo.MenuItem{
-			{Label: "批量解析链接…", Accelerator: "CmdOrCtrl+B", Click: run(func() { a.page = pageParse; a.batch.open = true })},
+			{Label: "批量解析链接…", Accelerator: "CmdOrCtrl+B", Click: run(func() { a.closeSubtitleViewer(); a.page = pageParse; a.batch.open = true })},
 			{Label: "全部开始下载", Click: run(func() { a.dm.ResumeAll() })},
 			{Label: "全部暂停下载", Click: run(func() { a.dm.PauseAll() })},
 			mygo.Separator(),

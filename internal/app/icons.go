@@ -40,6 +40,7 @@ var (
 	iconEye          = svg(`<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>`)
 	iconSubtitles    = svg(`<rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="M7 12h4"/><path d="M15 12h2"/><path d="M7 16h2"/><path d="M13 16h4"/>`)
 	iconChevronDown  = svg(`<polyline points="6 9 12 15 18 9"/>`)
+	iconChevronUp    = svg(`<polyline points="18 15 12 9 6 15"/>`)
 	iconChevronRight = svg(`<polyline points="9 18 15 12 9 6"/>`)
 	iconChevronLeft  = svg(`<polyline points="15 18 9 12 15 6"/>`)
 	iconLayers       = svg(`<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>`)

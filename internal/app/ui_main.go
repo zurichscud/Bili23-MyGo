@@ -41,6 +41,10 @@ func (a *App) view(c *ui.Context) {
 		ui.Column(c.Key("main-pane")).Grow(1).Shrink(1).MinWidth(0).Background(p.bg).Children(func() {
 			a.clipboardBanner(c)
 			ui.Box(c.Key("page-host")).Grow(1).MinHeight(0).MinWidth(0).Children(func() {
+				if a.subViewer.open {
+					a.subtitleViewerPageView(c)
+					return
+				}
 				switch a.page {
 				case pageParse:
 					a.parsePageView(c)
@@ -62,7 +66,7 @@ func (a *App) view(c *ui.Context) {
 	a.loginDialogView(c)
 	a.batchDialogView(c)
 	a.duplicateDialogView(c)
-	a.subtitleViewerDialogView(c)
+	a.episodePreviewDialogView(c)
 
 	if a.toast != "" {
 		c.Toast(a.toast)
@@ -71,26 +75,35 @@ func (a *App) view(c *ui.Context) {
 }
 
 func (a *App) registerShortcuts(c *ui.Context) {
-	c.OnShortcut(ui.Cmd, ui.Key1, func() { a.page = pageParse })
-	c.OnShortcut(ui.Cmd, ui.Key2, func() { a.page = pageDownloading })
-	c.OnShortcut(ui.Cmd, ui.Key3, func() { a.page = pageCompleted })
-	c.OnShortcut(ui.Cmd, ui.Key4, func() { a.openLibrary() })
-	c.OnShortcut(ui.Cmd, ui.Key5, func() { a.page = pageHistory })
-	c.OnShortcut(ui.Cmd, ui.KeyComma, func() { a.page = pageSettings })
+	c.OnShortcut(ui.Cmd, ui.Key1, func() { a.closeSubtitleViewer(); a.page = pageParse })
+	c.OnShortcut(ui.Cmd, ui.Key2, func() { a.closeSubtitleViewer(); a.page = pageDownloading })
+	c.OnShortcut(ui.Cmd, ui.Key3, func() { a.closeSubtitleViewer(); a.page = pageCompleted })
+	c.OnShortcut(ui.Cmd, ui.Key4, func() { a.closeSubtitleViewer(); a.openLibrary() })
+	c.OnShortcut(ui.Cmd, ui.Key5, func() { a.closeSubtitleViewer(); a.page = pageHistory })
+	c.OnShortcut(ui.Cmd, ui.KeyComma, func() { a.closeSubtitleViewer(); a.page = pageSettings })
 	c.OnShortcut(ui.Cmd, ui.KeyL, func() {
+		a.closeSubtitleViewer()
 		a.page = pageParse
 		a.closeParsePreview()
 		a.parseHomeScroll.ScrollTo(0, 0, ui.Smooth)
 		a.urlBox.Focus(c)
 	})
 	c.OnShortcut(ui.Cmd, ui.KeyBracketLeft, func() {
+		if a.subViewer.open {
+			a.closeSubtitleViewer()
+			return
+		}
 		if a.page == pageParse && a.parseResult != nil {
-			a.closeParsePreview()
+			a.navigateParseBack()
 		}
 	})
 	c.OnShortcut(0, ui.KeyBack, func() {
+		if a.subViewer.open {
+			a.closeSubtitleViewer()
+			return
+		}
 		if a.page == pageParse && a.parseResult != nil {
-			a.closeParsePreview()
+			a.navigateParseBack()
 		}
 	})
 }
@@ -235,9 +248,11 @@ func (a *App) navRow(c *ui.Context, icon *ui.SVG, label string, target pageKind,
 		}
 	})
 	if b.Clicked() {
+		wasSubViewer := a.subViewer.open
+		a.closeSubtitleViewer()
 		if target == pageLibrary {
 			a.openLibrary()
-		} else if target == pageParse && a.page == pageParse && a.parseResult != nil {
+		} else if target == pageParse && a.page == pageParse && a.parseResult != nil && !wasSubViewer {
 			a.closeParsePreview()
 		} else {
 			a.page = target
@@ -258,7 +273,7 @@ func (a *App) clipboardBanner(c *ui.Context) {
 		if actionPill(c.Key("clip-parse"), iconSearch, "立即解析", p.blue, p.onAccent).Height(26).PaddingX(12).Clicked() {
 			u := a.clipBannerURL
 			a.clipBannerURL = ""
-			a.openParseURL(u)
+			a.openDirectParseURL(u)
 		}
 		if iconBtn(c.Key("clip-close"), iconClose, 13, p.muted, "忽略").Clicked() {
 			a.clipBannerURL = ""

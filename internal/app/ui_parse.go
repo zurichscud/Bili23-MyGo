@@ -3,10 +3,11 @@ package app
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"bili23-mygo/internal/bilibili"
@@ -14,12 +15,26 @@ import (
 	"bili23-mygo/internal/download"
 )
 
-// openParseURL navigates to the Parse & Download flow for a fresh URL,
-// clearing any stale preview result before starting the new parse.
+// openParseURL navigates to the Parse & Download flow for an indirect URL open
+// (e.g. Completed record, Library card, Account menu, or history re-open).
 func (a *App) openParseURL(rawURL string) {
+	origin := a.page
+	a.closeSubtitleViewer()
 	a.page = pageParse
 	a.closeParsePreview()
-	a.startParse(rawURL, 1)
+	if origin != pageParse {
+		a.parseReturnPage = origin
+	}
+	a.startParseWithNav(rawURL, 1, nil, "", true)
+}
+
+// openDirectParseURL navigates to the Parse & Download flow for a directly pasted
+// or typed URL (e.g. clipboard banner).
+func (a *App) openDirectParseURL(rawURL string) {
+	a.closeSubtitleViewer()
+	a.page = pageParse
+	a.closeParsePreview()
+	a.startParseWithNav(rawURL, 1, nil, "", false)
 }
 
 // closeParsePreview exits the dedicated Preview page and returns to the
@@ -27,19 +42,170 @@ func (a *App) openParseURL(rawURL string) {
 func (a *App) closeParsePreview() {
 	a.parseGen++
 	a.parsing = false
+	a.parseStatusText = ""
 	a.parseErr = ""
 	a.parseResult = nil
+	a.parseNavStack = nil
+	a.parseReturnPage = pageParse
 	a.parseFilter = ""
 	a.parseScroll = ui.ScrollState{}
+	a.parseDescExpanded = false
+	a.previewCache = map[string]previewCacheEntry{}
+	a.clearPreviewState()
+	a.closeEpisodePreviewDialog()
+}
+
+func uploaderSpaceURL(uid int64) string {
+	return fmt.Sprintf("https://space.bilibili.com/%d", uid)
+}
+
+func canOpenUploaderSpace(res *bilibili.ParseResult, uid int64) bool {
+	if uid <= 0 {
+		return false
+	}
+	if res != nil && res.ParserType == "space" {
+		return false
+	}
+	return true
+}
+
+func isSpaceBrowseResult(res *bilibili.ParseResult) bool {
+	return res != nil && res.ParserType == "space"
+}
+
+func episodeDetailURL(ep *bilibili.Episode) string {
+	if ep == nil {
+		return ""
+	}
+	if ep.Attribute.Has(bilibili.AttrCheese) && ep.EPID > 0 {
+		return fmt.Sprintf("https://www.bilibili.com/cheese/play/ss%d", ep.EPID)
+	}
+	if ep.BVID != "" {
+		return "https://www.bilibili.com/video/" + ep.BVID
+	}
+	return strings.TrimSpace(ep.URL)
+}
+
+func (a *App) captureParseNavSnapshot() parseNavSnapshot {
+	return parseNavSnapshot{
+		urlInput:          a.urlInput,
+		parseResult:       a.parseResult,
+		parseFilter:       a.parseFilter,
+		parseScroll:       a.parseScroll,
+		parseDescExpanded: a.parseDescExpanded,
+		previewEp:         a.previewEp,
+		previewPlayInfo:   a.previewPlayInfo,
+		previewSel:        a.previewSel,
+		previewErr:        a.previewErr,
+	}
+}
+
+func (a *App) navigateToUploaderSpace(uid int64, uploader string) {
+	if uid <= 0 || a.parsing {
+		return
+	}
+	var prev *parseNavSnapshot
+	if a.parseResult != nil {
+		snap := a.captureParseNavSnapshot()
+		prev = &snap
+	}
+	statusText := "正在进入 UP 主空间…"
+	if name := strings.TrimSpace(uploader); name != "" {
+		statusText = fmt.Sprintf("正在进入 %s 的空间…", name)
+	}
+	a.startParseWithNav(uploaderSpaceURL(uid), 1, prev, statusText, true)
+}
+
+func (a *App) navigateToEpisodeDetail(ep *bilibili.Episode) {
+	if ep == nil || ep.Expired || a.parsing {
+		return
+	}
+	targetURL := episodeDetailURL(ep)
+	if targetURL == "" {
+		return
+	}
+	var prev *parseNavSnapshot
+	if a.parseResult != nil {
+		snap := a.captureParseNavSnapshot()
+		prev = &snap
+	}
+	statusText := "正在进入视频详情…"
+	if title := strings.TrimSpace(ep.Title); title != "" {
+		runes := []rune(title)
+		if len(runes) > 24 {
+			title = string(runes[:24]) + "…"
+		}
+		statusText = fmt.Sprintf("正在打开：%s", title)
+	}
+	a.startParseWithNav(targetURL, 1, prev, statusText, true)
+}
+
+func parseReturnPageLabel(p pageKind) string {
+	switch p {
+	case pageDownloading:
+		return "下载管理"
+	case pageCompleted:
+		return "已完成"
+	case pageLibrary:
+		return "我的收藏与追番"
+	case pageHistory:
+		return "历史与日志"
+	case pageSettings:
+		return "设置"
+	default:
+		return ""
+	}
+}
+
+func (a *App) navigateParseBack() {
+	if len(a.parseNavStack) == 0 {
+		retPage := a.parseReturnPage
+		a.closeParsePreview()
+		if retPage != pageParse {
+			a.page = retPage
+		}
+		return
+	}
+	last := a.parseNavStack[len(a.parseNavStack)-1]
+	a.parseNavStack = a.parseNavStack[:len(a.parseNavStack)-1]
+	a.parseGen++
+	a.parsing = false
+	a.parseStatusText = ""
+	a.parseErr = ""
+	a.urlInput = last.urlInput
+	a.parseResult = last.parseResult
+	a.parseFilter = last.parseFilter
+	a.parseScroll = last.parseScroll
+	a.parseDescExpanded = last.parseDescExpanded
 	a.previewGen++
 	a.previewLoading = false
-	a.previewErr = ""
-	a.previewEp = nil
-	a.previewPlayInfo = nil
-	a.previewSel = nil
+	a.previewEp = last.previewEp
+	a.previewPlayInfo = last.previewPlayInfo
+	a.previewSel = last.previewSel
+	a.previewErr = last.previewErr
+	a.previewCache = map[string]previewCacheEntry{}
+	if a.previewEp != nil && a.previewPlayInfo != nil && a.previewSel != nil {
+		a.previewCache[previewCacheKey(a.previewEp, a.dlOpts)] = previewCacheEntry{
+			playInfo: a.previewPlayInfo,
+			sel:      a.previewSel,
+		}
+	}
+	a.closeEpisodePreviewDialog()
+	if a.parseResult != nil {
+		download.MarkDownloadedEpisodes(a.store, a.parseResult.Episodes, a.cfg.Snapshot().MarkDownloaded)
+	}
 }
 
 func (a *App) startParse(rawURL string, page int) {
+	a.startParseWithNav(rawURL, page, nil, "", true)
+}
+
+func (a *App) startDirectParse(rawURL string) {
+	a.parseReturnPage = pageParse
+	a.startParseWithNav(rawURL, 1, nil, "", false)
+}
+
+func (a *App) startParseWithNav(rawURL string, page int, prevSnap *parseNavSnapshot, statusText string, indirect bool) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		a.toast = "请输入 B 站视频 / 番剧 / 课程 / 收藏夹 / 空间链接或 BV 号"
@@ -49,28 +215,25 @@ func (a *App) startParse(rawURL string, page int) {
 	gen := a.parseGen
 	a.urlInput = u
 	a.parsing = true
+	a.parseStatusText = statusText
 	a.parseErr = ""
-	a.previewGen++
-	a.previewEp = nil
-	a.previewPlayInfo = nil
-	a.previewSel = nil
-	a.previewErr = ""
-	a.previewLoading = false
+	if prevSnap == nil {
+		a.clearPreviewState()
+	}
+
+	parse := a.client.ParseURL
+	if a.parseFn != nil {
+		parse = a.parseFn
+	}
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		res, err := a.client.ParseURL(ctx, u, page)
+		res, err := parse(ctx, u, page)
 		if err == nil && res != nil {
 			download.MarkDownloadedEpisodes(a.store, res.Episodes, a.cfg.Snapshot().MarkDownloaded)
 			if a.cfg.Snapshot().SaveParseHistory {
-				a.store.AddParseHistory(res.Title, res.SourceURL, res.Category)
-			}
-			// Auto-select highlighted episode (or single item) for immediate convenience.
-			if len(res.Episodes) == 1 {
-				res.Episodes[0].Selected = true
-			} else if res.HighlightIdx >= 0 && res.HighlightIdx < len(res.Episodes) {
-				res.Episodes[res.HighlightIdx].Selected = true
+				a.store.AddParseHistoryEntry(res.Title, res.SourceURL, res.Category, indirect)
 			}
 		}
 
@@ -79,42 +242,174 @@ func (a *App) startParse(rawURL string, page int) {
 				return
 			}
 			a.parsing = false
+			a.parseStatusText = ""
 			if err != nil {
+				if prevSnap != nil {
+					a.urlInput = prevSnap.urlInput
+				}
 				a.parseErr = err.Error()
 				a.appendLog("ERROR", fmt.Sprintf("解析失败 [%s]: %v", u, err))
 				return
 			}
-			a.parseResult = res
-			a.parseFilter = res.SearchKeyword
-			a.parseScroll = ui.ScrollState{}
-			a.appendLog("INFO", fmt.Sprintf("解析成功 [%s] %s (%d 条)", res.Category, res.Title, len(res.Episodes)))
-
-			// Auto-preview first previewable candidate
-			a.startPreviewForResult(res)
+			a.applyParseResult(res, prevSnap)
 		})
 	}()
 }
 
-func (a *App) startPreviewForResult(res *bilibili.ParseResult) {
-	if res == nil || len(res.Episodes) == 0 {
-		return
+func (a *App) applyParseResult(res *bilibili.ParseResult, prevSnap *parseNavSnapshot) {
+	if prevSnap != nil && prevSnap.parseResult != nil {
+		snap := *prevSnap
+		if a.parseResult == snap.parseResult {
+			snap.parseFilter = a.parseFilter
+			snap.parseScroll = a.parseScroll
+			snap.parseDescExpanded = a.parseDescExpanded
+			snap.previewEp = a.previewEp
+			snap.previewPlayInfo = a.previewPlayInfo
+			snap.previewSel = a.previewSel
+			snap.previewErr = a.previewErr
+		}
+		const maxParseNavStack = 16
+		if len(a.parseNavStack) >= maxParseNavStack {
+			a.parseNavStack = append(a.parseNavStack[1:], snap)
+		} else {
+			a.parseNavStack = append(a.parseNavStack, snap)
+		}
 	}
-	var candidates []*bilibili.Episode
-	if res.HighlightIdx >= 0 && res.HighlightIdx < len(res.Episodes) && bilibili.CanPreviewEpisode(res.Episodes[res.HighlightIdx]) {
-		candidates = append(candidates, res.Episodes[res.HighlightIdx])
+	a.parseDescExpanded = false
+	a.previewCache = map[string]previewCacheEntry{}
+	a.clearPreviewState()
+	a.closeEpisodePreviewDialog()
+
+	a.parseResult = res
+	a.parseFilter = res.SearchKeyword
+	a.parseScroll = ui.ScrollState{}
+	a.appendLog("INFO", fmt.Sprintf("解析成功 [%s] %s (%d 条)", res.Category, res.Title, len(res.Episodes)))
+
+	a.syncPreviewToSelection(nil)
+}
+
+func episodePreviewKey(ep *bilibili.Episode) string {
+	if ep == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%d", ep.BVID, ep.CID, ep.EPID, ep.SID, ep.CourseID, ep.SectionID)
+}
+
+func previewCacheKey(ep *bilibili.Episode, opts download.TaskOptions) string {
+	return fmt.Sprintf("%s|%d|%d|%d", episodePreviewKey(ep), opts.VideoQualityID, opts.VideoCodecID, opts.AudioQualityID)
+}
+
+func hasPreviewableEpisode(res *bilibili.ParseResult) bool {
+	if res == nil {
+		return false
 	}
 	for _, ep := range res.Episodes {
-		if len(candidates) >= 3 {
-			break
-		}
-		if bilibili.CanPreviewEpisode(ep) && (len(candidates) == 0 || candidates[0] != ep) {
-			candidates = append(candidates, ep)
+		if bilibili.CanPreviewEpisode(ep) {
+			return true
 		}
 	}
-	if len(candidates) == 0 {
+	return false
+}
+
+func selectionEstimatedSize(sel *bilibili.ResolvedSelection, types download.DownloadType) int64 {
+	if sel == nil {
+		return 0
+	}
+	var total int64
+	if types.Has(download.TypeVideo) {
+		total += sel.EstimatedVideoSize
+	}
+	if types.Has(download.TypeAudio) {
+		total += sel.EstimatedAudioSize
+	}
+	return total
+}
+
+func (a *App) clearPreviewState() {
+	a.previewGen++
+	a.previewLoading = false
+	a.previewErr = ""
+	a.previewEp = nil
+	a.previewPlayInfo = nil
+	a.previewSel = nil
+}
+
+func (a *App) closeEpisodePreviewDialog() {
+	a.epPreviewDlg.gen++
+	a.epPreviewDlg.open = false
+	a.epPreviewDlg.loading = false
+	a.epPreviewDlg.err = ""
+	a.epPreviewDlg.ep = nil
+	a.epPreviewDlg.playInfo = nil
+	a.epPreviewDlg.sel = nil
+}
+
+func (a *App) storePreviewCache(ep *bilibili.Episode, opts download.TaskOptions, pi *bilibili.PlayInfo, sel *bilibili.ResolvedSelection) {
+	if ep == nil || sel == nil {
 		return
 	}
-	a.previewEpisode(candidates...)
+	if a.previewCache == nil {
+		a.previewCache = map[string]previewCacheEntry{}
+	}
+	a.previewCache[previewCacheKey(ep, opts)] = previewCacheEntry{
+		playInfo: pi,
+		sel:      sel,
+	}
+}
+
+func (a *App) fetchEpisodePreview(ctx context.Context, ep *bilibili.Episode, opts download.TaskOptions) (*bilibili.PlayInfo, *bilibili.ResolvedSelection, error) {
+	if a.previewFn != nil {
+		return a.previewFn(ctx, ep, opts)
+	}
+	pi, err := a.client.FetchPlayInfo(ctx, ep, opts.VideoQualityID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sel, err := a.client.ResolveSelection(ctx, pi, opts.VideoQualityID, opts.VideoCodecID, opts.AudioQualityID, true)
+	if err != nil {
+		return pi, nil, err
+	}
+	return pi, sel, nil
+}
+
+func (a *App) syncPreviewToSelection(preferred *bilibili.Episode) {
+	selected := a.selectedEpisodes()
+	if len(selected) == 0 {
+		a.clearPreviewState()
+		return
+	}
+
+	var target *bilibili.Episode
+	if preferred != nil && preferred.Selected && !preferred.Expired && bilibili.CanPreviewEpisode(preferred) {
+		target = preferred
+	} else if a.previewEp != nil && a.previewEp.Selected && !a.previewEp.Expired && bilibili.CanPreviewEpisode(a.previewEp) {
+		if a.previewLoading || a.previewSel != nil {
+			return
+		}
+		target = a.previewEp
+	} else {
+		for _, ep := range selected {
+			if bilibili.CanPreviewEpisode(ep) {
+				target = ep
+				break
+			}
+		}
+	}
+	if target == nil {
+		a.clearPreviewState()
+		return
+	}
+
+	if entry, ok := a.previewCache[previewCacheKey(target, a.dlOpts)]; ok && entry.sel != nil {
+		a.previewGen++
+		a.previewLoading = false
+		a.previewErr = ""
+		a.previewEp = target
+		a.previewPlayInfo = entry.playInfo
+		a.previewSel = entry.sel
+		return
+	}
+	a.previewEpisode(target)
 }
 
 func (a *App) previewEpisode(candidates ...*bilibili.Episode) {
@@ -132,58 +427,82 @@ func (a *App) previewEpisode(candidates ...*bilibili.Episode) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		var playInfo *bilibili.PlayInfo
+		var sel *bilibili.ResolvedSelection
 		var chosenEp *bilibili.Episode
 		var lastErr error
 		for _, ep := range candidates {
-			pi, err := a.client.FetchPlayInfo(ctx, ep, opts.VideoQualityID)
-			if err == nil {
+			pi, resolved, err := a.fetchEpisodePreview(ctx, ep, opts)
+			if err == nil && resolved != nil {
 				playInfo = pi
+				sel = resolved
 				chosenEp = ep
 				break
 			}
-			lastErr = err
+			if err != nil {
+				lastErr = err
+			}
 		}
-		if playInfo == nil {
+		if sel == nil {
 			a.post(func() {
 				if a.previewGen != gen {
 					return
 				}
 				a.previewLoading = false
-				a.previewErr = lastErr.Error()
+				if lastErr != nil {
+					a.previewErr = lastErr.Error()
+				}
 			})
 			return
 		}
-		sel, selErr := a.client.ResolveSelection(ctx, playInfo, opts.VideoQualityID, opts.VideoCodecID, opts.AudioQualityID, true)
 		a.post(func() {
 			if a.previewGen != gen {
 				return
 			}
 			a.previewLoading = false
-			if selErr != nil {
-				a.previewErr = selErr.Error()
-				return
-			}
+			a.previewErr = ""
 			a.previewEp = chosenEp
 			a.previewPlayInfo = playInfo
 			a.previewSel = sel
+			a.storePreviewCache(chosenEp, opts, playInfo, sel)
 		})
 	}()
 }
 
 func (a *App) refreshPreviewSelection() {
-	if a.previewPlayInfo == nil {
+	if a.previewEp == nil || len(a.selectedEpisodes()) == 0 {
+		return
+	}
+	ep := a.previewEp
+	opts := a.dlOpts
+	if entry, ok := a.previewCache[previewCacheKey(ep, opts)]; ok && entry.sel != nil {
+		a.previewGen++
+		a.previewLoading = false
+		a.previewErr = ""
+		a.previewPlayInfo = entry.playInfo
+		a.previewSel = entry.sel
+		return
+	}
+	if a.previewPlayInfo == nil && a.previewFn == nil {
+		a.previewEpisode(ep)
 		return
 	}
 	a.previewGen++
 	gen := a.previewGen
 	pi := a.previewPlayInfo
-	opts := a.dlOpts
 	a.previewLoading = true
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		sel, err := a.client.ResolveSelection(ctx, pi, opts.VideoQualityID, opts.VideoCodecID, opts.AudioQualityID, true)
+		var nextPI *bilibili.PlayInfo
+		var sel *bilibili.ResolvedSelection
+		var err error
+		if a.previewFn != nil {
+			nextPI, sel, err = a.previewFn(ctx, ep, opts)
+		} else {
+			sel, err = a.client.ResolveSelection(ctx, pi, opts.VideoQualityID, opts.VideoCodecID, opts.AudioQualityID, true)
+			nextPI = pi
+		}
 		a.post(func() {
 			if a.previewGen != gen {
 				return
@@ -194,13 +513,17 @@ func (a *App) refreshPreviewSelection() {
 				return
 			}
 			a.previewErr = ""
+			if nextPI != nil {
+				a.previewPlayInfo = nextPI
+			}
 			a.previewSel = sel
+			a.storePreviewCache(ep, opts, a.previewPlayInfo, sel)
 		})
 	}()
 }
 
 func (a *App) selectedEpisodes() []*bilibili.Episode {
-	if a.parseResult == nil {
+	if a.parseResult == nil || isSpaceBrowseResult(a.parseResult) {
 		return nil
 	}
 	var out []*bilibili.Episode
@@ -327,13 +650,13 @@ func (a *App) parseHomeInputView(c *ui.Context) {
 				"链接输入框", 42, &a.urlBox,
 			)
 			if inp.Submitted() && !a.parsing {
-				a.startParse(a.urlInput, 1)
+				a.startDirectParse(a.urlInput)
 			}
 			parseBtn := actionPill(c.Key("parse-btn"), iconSearch, "解析", p.accent, p.onAccent).
 				Height(42).PaddingX(22).Disabled(a.parsing).
 				Shadow(0, 4, 14, -4, p.accent.Alpha(0.42))
 			if parseBtn.Clicked() {
-				a.startParse(a.urlInput, 1)
+				a.startDirectParse(a.urlInput)
 			}
 			batchBtn := subtlePill(c.Key("batch-btn"), p, iconBatch, "批量解析").Height(42).PaddingX(16)
 			if batchBtn.Clicked() {
@@ -360,7 +683,7 @@ func (a *App) parseHomeInputView(c *ui.Context) {
 
 func (a *App) parseHomeHistoryView(c *ui.Context) {
 	p := a.pal
-	all := a.store.ListParseHistory()
+	all := a.store.ListDirectParseHistory()
 
 	cats := []string{"全部"}
 	seenCat := map[string]bool{}
@@ -389,7 +712,7 @@ func (a *App) parseHomeHistoryView(c *ui.Context) {
 					searchInput(c.Key("home-hist-search"), p, &a.parseHistSearch, iconSearch, "按标题或链接筛选…", "搜索解析历史", 30, nil)
 				})
 				if subtlePill(c.Key("home-hist-clear"), p, iconTrash, "清空记录").Height(30).PaddingX(12).Clicked() {
-					a.store.ClearParseHistory()
+					a.store.ClearDirectParseHistory()
 					a.parseHistSearch = ""
 					a.parseHistCategory = ""
 					a.toast = "已清空解析历史"
@@ -487,11 +810,28 @@ func episodePartLabel(ep *bilibili.Episode, idx int) string {
 }
 
 type parseHeroMeta struct {
-	cover     string
-	bvid      string
-	uploader  string
-	pubDate   string
-	multiPart bool
+	cover       string
+	bvid        string
+	uploader    string
+	uploaderUID int64
+	uploaderPic string
+	pubDate     string
+	description string
+	multiPart   bool
+}
+
+func cleanVideoDescription(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSpace(s)
+	if s == "" || s == "-" {
+		return ""
+	}
+	return s
+}
+
+func isLongDescription(desc string) bool {
+	return strings.Count(desc, "\n") >= 3 || utf8.RuneCountInString(desc) > 130
 }
 
 func collectParseHeroMeta(res *bilibili.ParseResult, previewEp *bilibili.Episode) parseHeroMeta {
@@ -505,8 +845,10 @@ func collectParseHeroMeta(res *bilibili.ParseResult, previewEp *bilibili.Episode
 	}
 
 	var (
-		bvidVal, uploaderVal, dateVal       string
-		bvidMixed, uploaderMixed, dateMixed bool
+		bvidVal, uploaderVal, uploaderPicVal, dateVal, descVal string
+		uploaderUIDVal                                         int64
+		bvidMixed, uploaderMixed, uploaderUIDMixed             bool
+		dateMixed, descMixed                                   bool
 	)
 	for _, ep := range res.Episodes {
 		if m.cover == "" && ep.Cover != "" {
@@ -526,11 +868,28 @@ func collectParseHeroMeta(res *bilibili.ParseResult, previewEp *bilibili.Episode
 				uploaderMixed = true
 			}
 		}
+		if ep.UploaderUID > 0 {
+			if uploaderUIDVal == 0 {
+				uploaderUIDVal = ep.UploaderUID
+			} else if uploaderUIDVal != ep.UploaderUID {
+				uploaderUIDMixed = true
+			}
+		}
+		if uploaderPicVal == "" && ep.UploaderPic != "" {
+			uploaderPicVal = ep.UploaderPic
+		}
 		if dt := formatDate(ep.DynTime()); dt != "" {
 			if dateVal == "" {
 				dateVal = dt
 			} else if dateVal != dt {
 				dateMixed = true
+			}
+		}
+		if desc := cleanVideoDescription(ep.Description); desc != "" {
+			if descVal == "" {
+				descVal = desc
+			} else if descVal != desc {
+				descMixed = true
 			}
 		}
 	}
@@ -539,11 +898,25 @@ func collectParseHeroMeta(res *bilibili.ParseResult, previewEp *bilibili.Episode
 	}
 	if !uploaderMixed {
 		m.uploader = uploaderVal
+		if !uploaderUIDMixed {
+			m.uploaderUID = uploaderUIDVal
+			m.uploaderPic = uploaderPicVal
+		}
 	}
 	if m.multiPart || !dateMixed {
 		m.pubDate = dateVal
 	}
+	if !descMixed {
+		m.description = descVal
+	}
 	return m
+}
+
+func (a *App) downloadDockHeight() float32 {
+	if len(a.selectedEpisodes()) > 0 && a.previewSel != nil && a.previewSel.CodecFallback && a.dlOpts.Types.Has(download.TypeVideo) {
+		return 154
+	}
+	return dlDockHeight
 }
 
 // parsePreviewView renders the dedicated Parse Preview page with a top Back button,
@@ -551,35 +924,55 @@ func collectParseHeroMeta(res *bilibili.ParseResult, previewEp *bilibili.Episode
 func (a *App) parsePreviewView(c *ui.Context) {
 	p := a.pal
 	res := a.parseResult
-	bottomInset := float32(dlDockHeight + 24)
+	spaceBrowse := isSpaceBrowseResult(res)
+	dockH := a.downloadDockHeight()
+	bottomInset := dockH + 24
+	scrollBottomInset := dockH
+	if spaceBrowse {
+		bottomInset = 36
+		scrollBottomInset = 0
+	}
+
+	backTooltip := "返回解析下载主界面 (⌘[)"
+	backContext := ""
+	if len(a.parseNavStack) > 0 {
+		prev := a.parseNavStack[len(a.parseNavStack)-1]
+		if prev.parseResult != nil && prev.parseResult.Title != "" {
+			backTooltip = fmt.Sprintf("返回上一页：%s (⌘[)", prev.parseResult.Title)
+			backContext = "来自：" + prev.parseResult.Title
+		} else {
+			backTooltip = "返回上一页 (⌘[)"
+		}
+	} else if name := parseReturnPageLabel(a.parseReturnPage); name != "" {
+		backTooltip = fmt.Sprintf("返回%s (⌘[)", name)
+		backContext = "来自：" + name
+	}
 
 	ui.Box(c.Key("parse-preview")).Fill().Children(func() {
 		ui.Scroll(c.Key("parse-scroll")).Fill().TrackScroll(&a.parseScroll).
 			Padding(topEdgeHeight+4, pagePad, bottomInset, pagePad).
-			ScrollbarInsets(topEdgeHeight, 0, dlDockHeight, 0).Gap(18).Children(func() {
+			ScrollbarInsets(topEdgeHeight, 0, scrollBottomInset, 0).Gap(18).Children(func() {
 			// Dedicated preview navigation bar
 			ui.Row(c.Key("preview-topbar")).AlignItems(ui.Center).Gap(10).Children(func() {
 				backBtn := subtlePill(c.Key("parse-back"), p, iconChevronLeft, "返回").
-					Height(32).PaddingX(13).Tooltip("返回解析下载主界面 (⌘[)")
+					Height(32).PaddingX(13).Tooltip(backTooltip)
 				if backBtn.Clicked() {
-					a.closeParsePreview()
+					a.navigateParseBack()
+				}
+				if backContext != "" {
+					ui.Text(c, backContext).FontSize(12).TextColor(p.faint).
+						SingleLine().Shrink(1).MinWidth(0).MaxWidth(360)
 				}
 				ui.Spacer(c)
 				if a.parsing {
+					statusMsg := "正在加载…"
+					if a.parseStatusText != "" {
+						statusMsg = a.parseStatusText
+					}
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Spinner(c).Size(14, 14)
-						ui.Text(c, "正在加载…").FontSize(12).FontWeight(500).TextColor(p.accent)
+						ui.Text(c, statusMsg).FontSize(12).FontWeight(500).TextColor(p.accent)
 					})
-				}
-				if res.SourceURL != "" {
-					if subtlePill(c.Key("parse-refresh"), p, iconRefresh, "重新解析").Height(30).PaddingX(12).Disabled(a.parsing).Clicked() {
-						a.startParse(res.SourceURL, max(1, res.CurrentPage))
-					}
-					if strings.HasPrefix(res.SourceURL, "http://") || strings.HasPrefix(res.SourceURL, "https://") {
-						if iconBtn(c.Key("parse-open-url"), iconExternal, 14, p.muted, "在浏览器中打开原链接").Clicked() {
-							_ = mygo.Shell.OpenExternal(res.SourceURL)
-						}
-					}
 				}
 			})
 
@@ -596,13 +989,16 @@ func (a *App) parsePreviewView(c *ui.Context) {
 		// Floating frosted top scroll edge (macOS 26 style)
 		scrollTopEdge(c, p, a.parseScroll.Y)
 
-		// Floating frosted bottom download dock (mirrors MyGo Music playerBar)
-		a.downloadOptionsBarView(c)
+		if !spaceBrowse {
+			// Floating frosted bottom download dock (mirrors MyGo Music playerBar)
+			a.downloadOptionsBarView(c)
+		}
 	})
 }
 
 func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 	p := a.pal
+	spaceBrowse := isSpaceBrowseResult(res)
 
 	// Filter current page items locally when parseFilter is typed
 	kw := strings.ToLower(strings.TrimSpace(a.parseFilter))
@@ -669,9 +1065,6 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 					TextColor(p.text).MaxLines(2).LineHeight(1.22)
 
 				var meta []string
-				if hero.uploader != "" {
-					meta = append(meta, "UP: "+hero.uploader)
-				}
 				if res.TotalItems > 0 {
 					meta = append(meta, fmt.Sprintf("共 %d 条（本页 %d 条）", res.TotalItems, len(res.Episodes)))
 				} else if hero.multiPart {
@@ -679,13 +1072,34 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 				} else {
 					meta = append(meta, fmt.Sprintf("共 %d 条", len(res.Episodes)))
 				}
-				selCnt := len(a.selectedEpisodes())
-				if selCnt > 0 {
-					meta = append(meta, fmt.Sprintf("已选 %d 条", selCnt))
+				if !spaceBrowse {
+					selCnt := len(a.selectedEpisodes())
+					if selCnt > 0 {
+						meta = append(meta, fmt.Sprintf("已选 %d 条", selCnt))
+					}
 				}
-				ui.Text(c, strings.Join(meta, " · ")).FontSize(12.5).FontFeatures("tnum").TextColor(p.muted).SingleLine()
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					if hero.uploader != "" {
+						if canOpenUploaderSpace(res, hero.uploaderUID) {
+							a.heroUploaderButton(c, hero.uploader, hero.uploaderUID, hero.uploaderPic)
+						} else {
+							ui.Text(c, "UP: "+hero.uploader).FontSize(12.5).TextColor(p.muted).SingleLine()
+						}
+					}
+					if len(meta) > 0 {
+						if hero.uploader != "" {
+							ui.Text(c, "·").FontSize(12.5).TextColor(p.faint).SingleLine()
+						}
+						ui.Text(c, strings.Join(meta, " · ")).FontSize(12.5).FontFeatures("tnum").TextColor(p.muted).SingleLine()
+					}
+				})
 			})
 		})
+
+		// Hero Video Description (collapsible + selectable + copyable)
+		if hero.description != "" {
+			a.parseHeroDescriptionView(c, hero.description)
+		}
 
 		// Bangumi sibling season switcher
 		if len(res.Seasons) > 1 {
@@ -702,34 +1116,40 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 		// Clean inline selection & search toolbar
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Padding(6, 0, 8, 0).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.hairline).Children(func() {
-			if subtlePill(c.Key("sel-all"), p, nil, "全选").Height(28).PaddingX(12).Clicked() {
-				for _, ep := range visible {
-					if !ep.Expired {
-						ep.Selected = true
+			if !spaceBrowse {
+				if subtlePill(c.Key("sel-all"), p, nil, "全选").Height(28).PaddingX(12).Clicked() {
+					for _, ep := range visible {
+						if !ep.Expired {
+							ep.Selected = true
+						}
 					}
+					a.syncPreviewToSelection(nil)
 				}
-			}
-			if subtlePill(c.Key("sel-inv"), p, nil, "反选").Height(28).PaddingX(12).Clicked() {
-				for _, ep := range visible {
-					if !ep.Expired {
-						ep.Selected = !ep.Selected
+				if subtlePill(c.Key("sel-inv"), p, nil, "反选").Height(28).PaddingX(12).Clicked() {
+					for _, ep := range visible {
+						if !ep.Expired {
+							ep.Selected = !ep.Selected
+						}
 					}
+					a.syncPreviewToSelection(nil)
 				}
-			}
-			if subtlePill(c.Key("sel-undl"), p, nil, "选未下载").Height(28).PaddingX(12).Clicked() {
-				for _, ep := range visible {
-					ep.Selected = !ep.Expired && !ep.InDownloadHistory
+				if subtlePill(c.Key("sel-undl"), p, nil, "选未下载").Height(28).PaddingX(12).Clicked() {
+					for _, ep := range visible {
+						ep.Selected = !ep.Expired && !ep.InDownloadHistory
+					}
+					a.syncPreviewToSelection(nil)
 				}
-			}
-			if subtlePill(c.Key("sel-none"), p, nil, "清空勾选").Height(28).PaddingX(12).Clicked() {
-				for _, ep := range res.Episodes {
-					ep.Selected = false
+				if subtlePill(c.Key("sel-none"), p, nil, "清空勾选").Height(28).PaddingX(12).Clicked() {
+					for _, ep := range res.Episodes {
+						ep.Selected = false
+					}
+					a.syncPreviewToSelection(nil)
 				}
-			}
 
-			ui.Box(c).Margin(0, 4, 0, 6).Children(func() {
-				ui.Checkbox(c.Key("single-rule"), &a.dlOpts.AsSingleVideo, "按单视频命名")
-			})
+				ui.Box(c).Margin(0, 4, 0, 6).Children(func() {
+					ui.Checkbox(c.Key("single-rule"), &a.dlOpts.AsSingleVideo, "按单视频命名")
+				})
+			}
 
 			ui.Spacer(c)
 
@@ -747,20 +1167,6 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 					a.startParse(nextURL, 1)
 				}
 			}
-
-			// Pagination controls
-			if res.Pagination && res.TotalPages > 1 {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-					if subtlePill(c.Key("pg-prev"), p, nil, "上一页").Height(28).PaddingX(10).Disabled(res.CurrentPage <= 1 || a.parsing).Clicked() {
-						a.startParse(res.SourceURL, res.CurrentPage-1)
-					}
-					ui.Textf(c, "%d / %d", res.CurrentPage, res.TotalPages).
-						FontSize(12).FontFeatures("tnum").TextColor(p.muted).PaddingX(4)
-					if subtlePill(c.Key("pg-next"), p, nil, "下一页").Height(28).PaddingX(10).Disabled(res.CurrentPage >= res.TotalPages || a.parsing).Clicked() {
-						a.startParse(res.SourceURL, res.CurrentPage+1)
-					}
-				})
-			}
 		})
 
 		// Borderless MyGo Music trackRow-style Episode List
@@ -772,7 +1178,11 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 					ui.Text(c, ep.SectionGroup).FontSize(12).FontWeight(700).LetterSpacing(0.2).
 						TextColor(p.muted).Margin(14, 12, 6, 12)
 				}
-				a.episodeRowView(c, ep, idx, hero.multiPart)
+				if spaceBrowse {
+					a.spaceVideoRowView(c, ep, idx)
+				} else {
+					a.episodeRowView(c, ep, idx, hero.multiPart)
+				}
 			}
 			if len(visible) == 0 {
 				ui.Column(c).Padding(48).Center().Gap(8).Children(func() {
@@ -781,6 +1191,75 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 				})
 			}
 		})
+
+		// Pagination controls at the bottom of the result list
+		if res.Pagination && res.TotalPages > 1 {
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Justify(ui.Center).Padding(8, 0, 0, 0).Children(func() {
+				if subtlePill(c.Key("pg-prev"), p, nil, "上一页").Height(28).PaddingX(10).Disabled(res.CurrentPage <= 1 || a.parsing).Clicked() {
+					a.startParse(res.SourceURL, res.CurrentPage-1)
+				}
+				ui.Textf(c, "%d / %d", res.CurrentPage, res.TotalPages).
+					FontSize(12).FontFeatures("tnum").TextColor(p.muted).PaddingX(4)
+				if subtlePill(c.Key("pg-next"), p, nil, "下一页").Height(28).PaddingX(10).Disabled(res.CurrentPage >= res.TotalPages || a.parsing).Clicked() {
+					a.startParse(res.SourceURL, res.CurrentPage+1)
+				}
+			})
+		}
+	})
+}
+
+func (a *App) parseHeroDescriptionView(c *ui.Context, desc string) {
+	p := a.pal
+	collapsible := isLongDescription(desc)
+
+	ui.Column(c.Key("hero-desc")).Padding(10, 14).Radius(12).
+		Background(p.surface).Border(0.5, p.hairline).Gap(6).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "视频简介").FontSize(11.5).FontWeight(600).TextColor(p.faint).SingleLine()
+			ui.Spacer(c)
+
+			copyBtn := ui.ButtonBase(c.Key("desc-copy")).Height(22).PaddingX(8).Gap(4).Radius(999).
+				AlignItems(ui.Center).Justify(ui.Center).FocusRing(false).Label("复制简介")
+			copyBg, copyFg := ui.Transparent, p.muted
+			if copyBtn.Hovered() {
+				copyBg, copyFg = p.hover, p.text
+			}
+			copyBtn.Background(copyBg).TextColor(copyFg).Children(func() {
+				ui.Icon(c, iconCopy).Size(12, 12)
+				ui.Text(c, "复制简介").FontSize(11.5).FontWeight(500).SingleLine()
+			})
+			if copyBtn.Clicked() {
+				c.WriteClipboard(desc)
+				a.toast = "已复制视频简介"
+			}
+
+			if collapsible {
+				toggleLabel := "展开全部"
+				toggleIcon := iconChevronDown
+				if a.parseDescExpanded {
+					toggleLabel = "收起简介"
+					toggleIcon = iconChevronUp
+				}
+				toggleBtn := ui.ButtonBase(c.Key("desc-toggle")).Height(22).PaddingX(8).Gap(3).Radius(999).
+					AlignItems(ui.Center).Justify(ui.Center).FocusRing(false).Label(toggleLabel)
+				toggleBg := ui.Transparent
+				if toggleBtn.Hovered() {
+					toggleBg = p.accentSoft
+				}
+				toggleBtn.Background(toggleBg).TextColor(p.accent).Children(func() {
+					ui.Text(c, toggleLabel).FontSize(11.5).FontWeight(600).SingleLine()
+					ui.Icon(c, toggleIcon).Size(12, 12)
+				})
+				if toggleBtn.Clicked() {
+					a.parseDescExpanded = !a.parseDescExpanded
+				}
+			}
+		})
+
+		descEl := ui.Text(c.Key("hero-desc-text"), desc).FontSize(12.5).LineHeight(1.55).TextColor(p.muted).Selectable()
+		if collapsible && !a.parseDescExpanded {
+			descEl.MaxLines(3)
+		}
 	})
 }
 
@@ -792,7 +1271,7 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 func (a *App) episodeRowView(c *ui.Context, ep *bilibili.Episode, idx int, multiPart bool) {
 	p := a.pal
 	key := fmt.Sprintf("ep-%d-%s-%d-%d", idx, ep.BVID, ep.CID, ep.EPID)
-	isPreviewed := a.previewEp == ep
+	isPreviewed := a.previewEp == ep && ep.Selected
 
 	rowHeight := float32(62)
 	accentInset := float32(15)
@@ -818,6 +1297,15 @@ func (a *App) episodeRowView(c *ui.Context, ep *bilibili.Episode, idx int, multi
 	if ep.Expired {
 		row.Opacity(0.45)
 	}
+	row.ContextMenu(func(m *ui.Menu) {
+		if m.Item("预览").Chosen() {
+			a.openEpisodePreviewDialog(ep)
+		}
+		if m.Item("复制名称").Disabled(strings.TrimSpace(ep.Title) == "").Chosen() {
+			c.WriteClipboard(ep.Title)
+			a.toast = "已复制名称"
+		}
+	})
 
 	titleColor := p.text
 	if isPreviewed {
@@ -828,7 +1316,13 @@ func (a *App) episodeRowView(c *ui.Context, ep *bilibili.Episode, idx int, multi
 		if isPreviewed {
 			ui.Box(c).Absolute().Left(0).Top(accentInset).Bottom(accentInset).Width(3).Radius(2).Background(p.accent)
 		}
-		ui.Checkbox(c.Key("chk"), &ep.Selected, "").Disabled(ep.Expired)
+		if ui.Checkbox(c.Key("chk"), &ep.Selected, "").Label("勾选：" + ep.Title).Disabled(ep.Expired).Changed() {
+			if ep.Selected {
+				a.syncPreviewToSelection(ep)
+			} else {
+				a.syncPreviewToSelection(nil)
+			}
+		}
 
 		if multiPart {
 			partBg, partFg := p.hover, p.muted
@@ -871,7 +1365,11 @@ func (a *App) episodeRowView(c *ui.Context, ep *bilibili.Episode, idx int, multi
 						ui.Text(c, ep.BVID).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
 					}
 					if ep.Uploader != "" {
-						ui.Text(c, ep.Uploader).FontSize(11.5).TextColor(p.muted).SingleLine()
+						if canOpenUploaderSpace(a.parseResult, ep.UploaderUID) {
+							a.rowUploaderButton(c, ep)
+						} else {
+							ui.Text(c, ep.Uploader).FontSize(11.5).TextColor(p.muted).SingleLine()
+						}
 					}
 					if dt := ep.DynTime(); dt > 0 {
 						ui.Text(c, formatDate(dt)).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
@@ -882,40 +1380,204 @@ func (a *App) episodeRowView(c *ui.Context, ep *bilibili.Episode, idx int, multi
 
 		ui.Text(c, formatDuration(ep.Duration)).FontSize(12).FontFeatures("tnum").
 			TextColor(p.faint).Width(48).TextAlign(ui.End).SingleLine()
+	})
+}
 
-		if bilibili.CanPreviewEpisode(ep) {
-			prevBtn := softChipBtn(c.Key("prev"), p, "预览流", isPreviewed).Height(26).PaddingX(10)
-			if prevBtn.Clicked() {
-				a.previewEpisode(ep)
-			}
+func (a *App) spaceVideoRowView(c *ui.Context, ep *bilibili.Episode, idx int) {
+	p := a.pal
+	key := fmt.Sprintf("space-ep-%d-%s-%d-%d", idx, ep.BVID, ep.CID, ep.EPID)
+	disabled := ep.Expired || a.parsing
+	b := ui.ButtonBase(c.Key(key)).WidthPercent(100).Height(64).Padding(0, 12).Gap(12).Radius(10).
+		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).
+		Label(ep.Title).Tooltip("点击进入视频详情页").Disabled(disabled)
+	hovered := b.Hovered() && !disabled
+	rowBg := ui.Transparent
+	titleColor, chevColor := p.text, p.faint
+	if hovered {
+		rowBg = p.hover
+		titleColor = p.accent
+		chevColor = p.accent
+	}
+	b.Background(b.AnimateColor(animKey("bg", p.dark), rowBg, ui.Animation{Duration: 100 * time.Millisecond}))
+	if ep.Expired {
+		b.Opacity(0.45)
+	}
+	b.ContextMenu(func(m *ui.Menu) {
+		if m.Item("预览").Chosen() {
+			a.openEpisodePreviewDialog(ep)
+		}
+		if m.Item("复制名称").Disabled(strings.TrimSpace(ep.Title) == "").Chosen() {
+			c.WriteClipboard(ep.Title)
+			a.toast = "已复制名称"
 		}
 	})
+	b.Children(func() {
+		ui.Text(c, ep.Number).FontSize(12.5).FontFeatures("tnum").
+			TextColor(p.faint).Width(28).TextAlign(ui.End).SingleLine()
+
+		a.thumbBox(c, ep.Cover, 76, 46, 6).Shadow(0, 2, 7, -1, p.cardShade)
+
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
+			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, ep.Title).FontSize(13.5).FontWeight(500).TextColor(titleColor).
+					SingleLine().Grow(1).Shrink(1).MinWidth(0)
+				if ep.InDownloadHistory {
+					tagChip(c, "✓ 已下载", p.greenSoft, p.green)
+				}
+				if ep.Badge != "" {
+					tagChip(c, ep.Badge, p.amberSoft, p.amber)
+				}
+			})
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				if ep.BVID != "" {
+					ui.Text(c, ep.BVID).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
+				}
+				if ep.Uploader != "" && ep.SpaceOwner != "" && ep.Uploader != ep.SpaceOwner {
+					ui.Text(c, ep.Uploader).FontSize(11.5).TextColor(p.muted).SingleLine()
+				}
+				if dt := ep.DynTime(); dt > 0 {
+					ui.Text(c, formatDate(dt)).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
+				}
+			})
+		})
+
+		ui.Text(c, formatDuration(ep.Duration)).FontSize(12).FontFeatures("tnum").
+			TextColor(p.faint).Width(48).TextAlign(ui.End).SingleLine()
+		ui.Icon(c, iconChevronRight).Size(14, 14).TextColor(chevColor)
+	})
+	if b.Clicked() {
+		a.navigateToEpisodeDetail(ep)
+	}
+}
+
+func (a *App) heroUploaderButton(c *ui.Context, name string, uid int64, avatarURL string) {
+	p := a.pal
+	b := ui.ButtonBase(c.Key("hero-up-space")).Height(26).Padding(0, 8, 0, 4).Gap(6).Radius(999).
+		AlignItems(ui.Center).Justify(ui.Center).FocusRing(false).
+		Label("UP: " + name).
+		Tooltip(fmt.Sprintf("进入 %s 的 B 站空间 (UID %d)", name, uid)).
+		Disabled(a.parsing)
+	bg, fg, chevFg := p.hover, p.text, p.faint
+	if b.Hovered() && !a.parsing {
+		bg, fg, chevFg = p.accentSoft, p.accent, p.accent
+	}
+	b.Background(b.AnimateColor(animKey("bg", p.dark), bg, ui.Animation{Duration: 110 * time.Millisecond}))
+	sc := float32(1)
+	if b.Pressed() && !a.parsing {
+		sc = 0.97
+	}
+	b.AnimatePose(ui.Pose{Scale: sc}, ui.Snappy)
+	b.Children(func() {
+		avatar := ui.Box(c).Size(18, 18).Radius(9).Background(p.accentSoft).Center().Shrink(0)
+		avatar.Children(func() {
+			if bmp := a.art.get(avatarURL, 64); bmp != nil {
+				ui.Image(c, bmp).Absolute().Fill().Fit(ui.Cover).Radius(9)
+			} else {
+				ui.Icon(c, iconUser).Size(10.5, 10.5).TextColor(p.accent)
+			}
+		})
+		ui.Text(c, name).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
+		ui.Icon(c, iconChevronRight).Size(11, 11).TextColor(chevFg)
+	})
+	if b.Clicked() {
+		a.navigateToUploaderSpace(uid, name)
+	}
+}
+
+func (a *App) rowUploaderButton(c *ui.Context, ep *bilibili.Episode) {
+	p := a.pal
+	b := ui.ButtonBase(c.Key("up-space")).Height(20).Padding(0, 6, 0, 4).Gap(3.5).Radius(999).
+		AlignItems(ui.Center).Justify(ui.Center).FocusRing(false).
+		Label("进入 UP 主空间：" + ep.Uploader).
+		Tooltip(fmt.Sprintf("进入 %s 的 B 站空间 (UID %d)", ep.Uploader, ep.UploaderUID)).
+		Disabled(a.parsing)
+	bg, fg := ui.Transparent, p.muted
+	if b.Hovered() && !a.parsing {
+		bg, fg = p.accentSoft, p.accent
+	}
+	b.Background(b.AnimateColor(animKey("bg", p.dark), bg, ui.Animation{Duration: 110 * time.Millisecond}))
+	b.Children(func() {
+		ui.Icon(c, iconUser).Size(10.5, 10.5).TextColor(fg)
+		ui.Text(c, ep.Uploader).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
+	})
+	if b.Clicked() {
+		a.navigateToUploaderSpace(ep.UploaderUID, ep.Uploader)
+	}
 }
 
 // downloadOptionsBarView renders the floating frosted bottom download dock,
 // inspired by MyGo Music's floating frosted playerBar.
 func (a *App) downloadOptionsBarView(c *ui.Context) {
 	p := a.pal
-	selCount := len(a.selectedEpisodes())
+	selected := a.selectedEpisodes()
+	selCount := len(selected)
+	totalDur := 0
+	for _, ep := range selected {
+		if ep.Duration > 0 {
+			totalDur += ep.Duration
+		}
+	}
 
+	dockH := a.downloadDockHeight()
 	// Frosted macOS 26 scroll edge melting content underneath
-	scrollBottomEdge(c, p, dlDockHeight, true, true)
+	scrollBottomEdge(c, p, dockH, true, true)
 
-	ui.Column(c.Key("dl-bar")).Absolute().Left(0).Right(0).Bottom(0).Height(dlDockHeight).
+	ui.Column(c.Key("dl-bar")).Absolute().Left(0).Right(0).Bottom(0).MinHeight(dockH).
 		Padding(12, pagePad, 12, pagePad).Gap(9).Justify(ui.Center).
 		BorderWidth(1, 0, 0, 0).BorderColor(p.hairline).Children(func() {
-		// Row 1: Stream Preview Readout + Codec Fallback Warning
+		// Row 1: Selection-aware Stream Preview Readout + Codec Fallback Warning
 		ui.Row(c).Gap(9).AlignItems(ui.Center).Wrap().Children(func() {
-			if a.previewLoading {
+			if selCount == 0 {
+				if hasPreviewableEpisode(a.parseResult) {
+					ui.Text(c, "请勾选需要下载的视频条目以查看媒体流与预估大小").FontSize(12).TextColor(p.muted)
+				} else {
+					ui.Text(c, "请勾选需要下载的条目（列表类内容将在下载时自动二次解析音视频流）").FontSize(12).TextColor(p.muted)
+				}
+				return
+			}
+
+			if selCount > 1 {
+				summary := fmt.Sprintf("已选 %d 项", selCount)
+				if totalDur > 0 {
+					summary += " · 总时长 " + formatDuration(totalDur)
+				}
+				tagChip(c, summary, p.hover, p.text)
+			}
+
+			wantVideo := a.dlOpts.Types.Has(download.TypeVideo)
+			wantAudio := a.dlOpts.Types.Has(download.TypeAudio)
+			switch {
+			case a.dlOpts.Types == 0:
+				ui.Icon(c, iconWarn).Size(14, 14).TextColor(p.amber)
+				ui.Text(c, "请至少勾选一项下载内容").FontSize(12).TextColor(p.amber)
+			case !wantVideo && !wantAudio:
+				var extras []string
+				if a.dlOpts.Types.Has(download.TypeDanmaku) {
+					extras = append(extras, "弹幕")
+				}
+				if a.dlOpts.Types.Has(download.TypeSubtitle) {
+					extras = append(extras, "字幕")
+				}
+				if a.dlOpts.Types.Has(download.TypeCover) {
+					extras = append(extras, "封面")
+				}
+				if a.dlOpts.Types.Has(download.TypeChapter) {
+					extras = append(extras, "章节")
+				}
+				if a.dlOpts.Types.Has(download.TypeMetadata) {
+					extras = append(extras, "NFO")
+				}
+				ui.Text(c, "仅下载附加内容："+strings.Join(extras, " / ")).FontSize(12).TextColor(p.muted)
+			case a.previewLoading:
 				ui.Spinner(c).Size(13, 13)
 				ui.Text(c, "正在探测媒体流与文件大小…").FontSize(12).TextColor(p.muted)
-			} else if a.previewErr != "" {
+			case a.previewErr != "":
 				ui.Icon(c, iconWarn).Size(14, 14).TextColor(p.amber)
 				ui.Text(c, "流预览提示："+a.previewErr).FontSize(12).TextColor(p.amber)
-			} else if a.previewSel != nil {
+			case a.previewSel != nil:
 				s := a.previewSel
 				tagChip(c, s.MediaType.String(), p.blueSoft, p.blue)
-				if s.Video != nil {
+				if wantVideo && s.Video != nil {
 					vInfo := fmt.Sprintf("视频 %s · %s", bilibili.VideoQualityShort(s.ActualQualityID), bilibili.VideoCodecShort(s.ActualCodecID))
 					if s.Video.Width > 0 && s.Video.Height > 0 {
 						vInfo += fmt.Sprintf(" (%dx%d", s.Video.Width, s.Video.Height)
@@ -929,22 +1591,46 @@ func (a *App) downloadOptionsBarView(c *ui.Context) {
 					}
 					ui.Text(c, vInfo).FontSize(12).FontWeight(500).FontFeatures("tnum").TextColor(p.text)
 				}
-				if s.Audio != nil {
+				if wantAudio && s.Audio != nil {
 					aInfo := "音频 " + bilibili.AudioQualityShort(s.ActualAudioID)
 					if s.EstimatedAudioSize > 0 {
 						aInfo += " · " + formatBytes(s.EstimatedAudioSize)
 					}
 					ui.Text(c, aInfo).FontSize(12).FontFeatures("tnum").TextColor(p.muted)
 				}
-				if s.EstimatedVideoSize+s.EstimatedAudioSize > 0 {
-					ui.Text(c, "约 "+formatBytes(s.EstimatedVideoSize+s.EstimatedAudioSize)).
+				singleSize := selectionEstimatedSize(s, a.dlOpts.Types)
+				if selCount == 1 && singleSize > 0 {
+					ui.Text(c, "约 "+formatBytes(singleSize)).
 						FontSize(12).FontWeight(700).FontFeatures("tnum").TextColor(p.accent)
+				} else if selCount > 1 {
+					allCached := true
+					var totalEst int64
+					for _, ep := range selected {
+						var epSel *bilibili.ResolvedSelection
+						if ep == a.previewEp && a.previewSel != nil {
+							epSel = a.previewSel
+						} else if entry, ok := a.previewCache[previewCacheKey(ep, a.dlOpts)]; ok && entry.sel != nil {
+							epSel = entry.sel
+						}
+						if epSel == nil {
+							allCached = false
+							break
+						}
+						totalEst += selectionEstimatedSize(epSel, a.dlOpts.Types)
+					}
+					if allCached && totalEst > 0 {
+						ui.Text(c, "合计约 "+formatBytes(totalEst)).
+							FontSize(12).FontWeight(700).FontFeatures("tnum").TextColor(p.accent)
+					} else if singleSize > 0 {
+						ui.Text(c, "单项约 "+formatBytes(singleSize)).
+							FontSize(12).FontWeight(700).FontFeatures("tnum").TextColor(p.accent)
+					}
 				}
-				if s.CodecFallback {
+				if wantVideo && s.CodecFallback {
 					tagChip(c, fmt.Sprintf("所选 %s 不可用，将回退至 %s",
 						bilibili.VideoCodecShort(s.RequestedCodecID), bilibili.VideoCodecShort(s.ActualCodecID)), p.amberSoft, p.amber)
 				}
-			} else {
+			default:
 				ui.Text(c, "列表类内容将在下载时自动二次解析音视频流").FontSize(12).TextColor(p.muted)
 			}
 		})
@@ -1143,9 +1829,6 @@ func (a *App) batchDialogView(c *ui.Context) {
 					})
 					if err == nil && res != nil {
 						download.MarkDownloadedEpisodes(a.store, res.Episodes, a.cfg.Snapshot().MarkDownloaded)
-						for _, ep := range res.Episodes {
-							ep.Selected = !ep.Expired
-						}
 					}
 					a.post(func() {
 						a.batch.parsing = false
@@ -1156,10 +1839,16 @@ func (a *App) batchDialogView(c *ui.Context) {
 						a.batch.open = false
 						a.page = pageParse
 						a.parseErr = ""
+						a.parseNavStack = nil
+						a.parseStatusText = ""
+						a.parseDescExpanded = false
+						a.previewCache = map[string]previewCacheEntry{}
+						a.clearPreviewState()
+						a.closeEpisodePreviewDialog()
 						a.parseResult = res
 						a.parseFilter = ""
 						a.parseScroll = ui.ScrollState{}
-						a.startPreviewForResult(res)
+						a.syncPreviewToSelection(nil)
 						a.toast = fmt.Sprintf("批量解析完成，共 %d 个条目", len(res.Episodes))
 					})
 				}()
@@ -1200,6 +1889,329 @@ func (a *App) duplicateDialogView(c *ui.Context) {
 				eps, opts := d.episodes, d.opts
 				d.open = false
 				a.enqueueAsync(eps, opts, true)
+			}
+		})
+	})
+}
+
+// --- Episode Stream Preview Dialog ---
+
+func (a *App) openEpisodePreviewDialog(ep *bilibili.Episode) {
+	if ep == nil {
+		return
+	}
+	d := &a.epPreviewDlg
+	d.gen++
+	gen := d.gen
+	d.open = true
+	d.ep = ep
+	d.err = ""
+	d.playInfo = nil
+	d.sel = nil
+	d.scroll = ui.ScrollState{}
+
+	if !bilibili.CanPreviewEpisode(ep) {
+		d.loading = false
+		return
+	}
+	if a.previewEp == ep && a.previewPlayInfo != nil && a.previewSel != nil {
+		d.playInfo = a.previewPlayInfo
+		d.sel = a.previewSel
+		d.loading = false
+		return
+	}
+	opts := a.dlOpts
+	if entry, ok := a.previewCache[previewCacheKey(ep, opts)]; ok && entry.sel != nil {
+		d.playInfo = entry.playInfo
+		d.sel = entry.sel
+		d.loading = false
+		return
+	}
+
+	d.loading = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		pi, sel, err := a.fetchEpisodePreview(ctx, ep, opts)
+		a.post(func() {
+			if a.epPreviewDlg.gen != gen {
+				return
+			}
+			a.epPreviewDlg.loading = false
+			if err != nil {
+				a.epPreviewDlg.err = err.Error()
+				return
+			}
+			a.epPreviewDlg.playInfo = pi
+			a.epPreviewDlg.sel = sel
+			a.storePreviewCache(ep, opts, pi, sel)
+		})
+	}()
+}
+
+func sortedCodecIDs(m map[int]*bilibili.VideoStream, declared []int) []int {
+	seen := map[int]bool{}
+	var ids []int
+	for cid := range m {
+		if !seen[cid] {
+			seen[cid] = true
+			ids = append(ids, cid)
+		}
+	}
+	for _, cid := range declared {
+		if !seen[cid] {
+			seen[cid] = true
+			ids = append(ids, cid)
+		}
+	}
+	order := func(cid int) int {
+		switch cid {
+		case bilibili.VideoCodecAVC:
+			return 0
+		case bilibili.VideoCodecHEVC:
+			return 1
+		case bilibili.VideoCodecAV1:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		oi, oj := order(ids[i]), order(ids[j])
+		if oi != oj {
+			return oi < oj
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
+}
+
+func (a *App) episodePreviewDialogView(c *ui.Context) {
+	p := a.pal
+	d := &a.epPreviewDlg
+	ui.DialogBase(c.Key("ep-preview-dlg"), &d.open, func(backdrop, panel ui.Element) {
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.36))
+		panel.Width(580).Padding(24).Radius(18).Gap(14).Background(p.bg).Border(0.5, p.popoverEdge).
+			Shadow(0, 24, 60, -12, ui.RGBA(0, 0, 0, 0.40))
+
+		if d.ep == nil {
+			return
+		}
+		ep := d.ep
+
+		// Header: cover + selectable title + episode meta + close button
+		ui.Row(c).Gap(14).AlignItems(ui.Start).Children(func() {
+			if ep.Cover != "" {
+				a.thumbBox(c, ep.Cover, 84, 52, 8).Shadow(0, 4, 12, -3, p.cardShade)
+			}
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(5).Children(func() {
+				ui.Text(c, ep.Title).FontSize(16).FontWeight(700).LetterSpacing(-0.2).
+					TextColor(p.text).LineHeight(1.3).Selectable()
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+					if ep.PartNumber > 0 {
+						tagChip(c, fmt.Sprintf("P%d", ep.PartNumber), p.hover, p.muted)
+					} else if strings.TrimSpace(ep.Number) != "" {
+						tagChip(c, "#"+strings.TrimSpace(ep.Number), p.hover, p.muted)
+					}
+					if ep.InDownloadHistory {
+						tagChip(c, "✓ 已下载", p.greenSoft, p.green)
+					}
+					if ep.Badge != "" {
+						tagChip(c, ep.Badge, p.amberSoft, p.amber)
+					}
+					if ep.BVID != "" {
+						ui.Text(c, ep.BVID).FontSize(11.5).FontFeatures("tnum").TextColor(p.muted).SingleLine()
+					}
+					if ep.CID > 0 {
+						ui.Textf(c, "CID %d", ep.CID).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
+					}
+					if ep.Duration > 0 {
+						ui.Text(c, formatDuration(ep.Duration)).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
+					}
+					if ep.Uploader != "" {
+						ui.Text(c, ep.Uploader).FontSize(11.5).TextColor(p.muted).SingleLine()
+					}
+					if dt := ep.DynTime(); dt > 0 {
+						ui.Text(c, formatDate(dt)).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
+					}
+				})
+			})
+			if iconBtn(c.Key("ep-prev-x"), iconClose, 14, p.muted, "关闭").Clicked() {
+				d.open = false
+			}
+		})
+
+		// Scrollable details body
+		ui.Scroll(c.Key("ep-prev-scroll")).TrackScroll(&d.scroll).MaxHeight(380).Gap(12).Children(func() {
+			// Current selection stream summary card
+			ui.Column(c).Padding(12, 14).Radius(12).Background(p.surface).Border(0.5, p.hairline).Gap(8).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, "当前匹配流").FontSize(12).FontWeight(700).TextColor(p.text).SingleLine()
+					if d.sel != nil {
+						tagChip(c, d.sel.MediaType.String(), p.blueSoft, p.blue)
+					}
+					if d.playInfo != nil && d.playInfo.IsDRM {
+						tagChip(c, "DRM 加密", p.redSoft, p.red)
+					}
+					if d.sel != nil && d.sel.CodecFallback {
+						tagChip(c, fmt.Sprintf("所选 %s 不可用，回退至 %s",
+							bilibili.VideoCodecShort(d.sel.RequestedCodecID), bilibili.VideoCodecShort(d.sel.ActualCodecID)), p.amberSoft, p.amber)
+					}
+				})
+
+				switch {
+				case !bilibili.CanPreviewEpisode(ep):
+					msg := "列表类内容将在下载时自动二次解析音视频流"
+					if ep.Expired {
+						msg = "该条目已失效，无法获取媒体流信息"
+					}
+					ui.Text(c, msg).FontSize(12.5).TextColor(p.muted)
+				case d.loading:
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Spinner(c).Size(14, 14)
+						ui.Text(c, "正在探测媒体流与可用画质…").FontSize(12.5).TextColor(p.muted)
+					})
+				case d.err != "":
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, iconWarn).Size(14, 14).TextColor(p.amber)
+						ui.Text(c, d.err).FontSize(12.5).TextColor(p.amber).Grow(1).Shrink(1).MinWidth(0)
+						if subtlePill(c.Key("ep-prev-retry"), p, iconRefresh, "重试").Height(26).PaddingX(10).Clicked() {
+							a.openEpisodePreviewDialog(ep)
+						}
+					})
+				case d.sel != nil:
+					s := d.sel
+					if s.Video != nil {
+						var parts []string
+						parts = append(parts, bilibili.VideoQualityLabel(s.ActualQualityID), bilibili.VideoCodecShort(s.ActualCodecID))
+						if s.Video.Width > 0 && s.Video.Height > 0 {
+							resText := fmt.Sprintf("%dx%d", s.Video.Width, s.Video.Height)
+							if s.Video.FrameRate != "" {
+								resText += " @" + s.Video.FrameRate
+							}
+							parts = append(parts, resText)
+						}
+						if br := formatBitrate(s.Video.Bandwidth); br != "" {
+							parts = append(parts, br)
+						}
+						if s.EstimatedVideoSize > 0 {
+							parts = append(parts, formatBytes(s.EstimatedVideoSize))
+						}
+						ui.Text(c, "视频："+strings.Join(parts, " · ")).FontSize(12.5).FontFeatures("tnum").TextColor(p.text).Selectable()
+					}
+					if s.Audio != nil {
+						var parts []string
+						parts = append(parts, bilibili.AudioQualityLabel(s.ActualAudioID))
+						if s.Audio.Codecs != "" {
+							parts = append(parts, s.Audio.Codecs)
+						}
+						if br := formatBitrate(s.Audio.Bandwidth); br != "" {
+							parts = append(parts, br)
+						}
+						if s.EstimatedAudioSize > 0 {
+							parts = append(parts, formatBytes(s.EstimatedAudioSize))
+						}
+						ui.Text(c, "音频："+strings.Join(parts, " · ")).FontSize(12.5).FontFeatures("tnum").TextColor(p.muted).Selectable()
+					}
+					if total := s.EstimatedVideoSize + s.EstimatedAudioSize; total > 0 {
+						ui.Text(c, "预估合计："+formatBytes(total)).FontSize(12.5).FontWeight(700).FontFeatures("tnum").TextColor(p.accent)
+					}
+				}
+			})
+
+			// Available video qualities & codecs table
+			if d.playInfo != nil && len(d.playInfo.AvailableQualities) > 0 {
+				ui.Column(c).Padding(12, 14).Radius(12).Background(p.surface).Border(0.5, p.hairline).Gap(8).Children(func() {
+					ui.Text(c, "可用画质与编码").FontSize(12).FontWeight(700).TextColor(p.text)
+					ui.Column(c).Gap(6).Children(func() {
+						for _, qid := range d.playInfo.AvailableQualities {
+							vsMap := d.playInfo.VideoStreams[qid]
+							var declared []int
+							if d.playInfo.DeclaredCodecs != nil {
+								declared = d.playInfo.DeclaredCodecs[qid]
+							}
+							codecIDs := sortedCodecIDs(vsMap, declared)
+							ui.Row(c).Gap(10).AlignItems(ui.Start).Children(func() {
+								ui.Text(c, bilibili.VideoQualityLabel(qid)).FontSize(12).FontWeight(600).
+									TextColor(p.text).Width(104).Shrink(0).SingleLine()
+								ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+									if len(codecIDs) == 0 {
+										ui.Text(c, "可用").FontSize(11.5).TextColor(p.faint)
+										return
+									}
+									for _, cid := range codecIDs {
+										label := bilibili.VideoCodecShort(cid)
+										if vs := vsMap[cid]; vs != nil {
+											var meta []string
+											if vs.Width > 0 && vs.Height > 0 {
+												r := fmt.Sprintf("%dx%d", vs.Width, vs.Height)
+												if vs.FrameRate != "" {
+													r += "@" + vs.FrameRate
+												}
+												meta = append(meta, r)
+											}
+											if br := formatBitrate(vs.Bandwidth); br != "" {
+												meta = append(meta, br)
+											}
+											if vs.Size > 0 {
+												meta = append(meta, formatBytes(vs.Size))
+											}
+											if len(meta) > 0 {
+												label += " · " + strings.Join(meta, " ")
+											}
+										}
+										tagChip(c, label, p.hover, p.muted)
+									}
+								})
+							})
+						}
+					})
+				})
+			}
+
+			// Available audio streams
+			if d.playInfo != nil && len(d.playInfo.AudioOrder) > 0 {
+				ui.Column(c).Padding(12, 14).Radius(12).Background(p.surface).Border(0.5, p.hairline).Gap(8).Children(func() {
+					ui.Text(c, "可用音质").FontSize(12).FontWeight(700).TextColor(p.text)
+					ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+						for _, aid := range d.playInfo.AudioOrder {
+							label := bilibili.AudioQualityLabel(aid)
+							if as := d.playInfo.AudioStreams[aid]; as != nil {
+								var meta []string
+								if br := formatBitrate(as.Bandwidth); br != "" {
+									meta = append(meta, br)
+								}
+								if as.Size > 0 {
+									meta = append(meta, formatBytes(as.Size))
+								}
+								if len(meta) > 0 {
+									label += " · " + strings.Join(meta, " ")
+								}
+							}
+							tagChip(c, label, p.hover, p.muted)
+						}
+					})
+				})
+			}
+
+			// Source link
+			if strings.TrimSpace(ep.URL) != "" {
+				ui.Column(c).Gap(4).PaddingX(2).Children(func() {
+					ui.Text(c, "来源链接").FontSize(11.5).FontWeight(600).TextColor(p.faint)
+					ui.Text(c, ep.URL).FontSize(12).TextColor(p.muted).Selectable()
+				})
+			}
+		})
+
+		// Footer
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Margin(2, 0, 0, 0).Children(func() {
+			if subtlePill(c.Key("ep-prev-copy"), p, iconCopy, "复制名称").Height(34).Disabled(strings.TrimSpace(ep.Title) == "").Clicked() {
+				c.WriteClipboard(ep.Title)
+				a.toast = "已复制名称"
+			}
+			ui.Spacer(c)
+			if subtlePill(c.Key("ep-prev-close"), p, nil, "关闭").Height(34).Clicked() {
+				d.open = false
 			}
 		})
 	})

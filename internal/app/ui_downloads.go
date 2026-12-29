@@ -11,8 +11,93 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"bili23-mygo/internal/additional"
+	"bili23-mygo/internal/bilibili"
 	"bili23-mygo/internal/download"
 )
+
+func normalizeEpisodeURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if strings.HasPrefix(u, "//") {
+		return "https:" + u
+	}
+	return u
+}
+
+func episodeParseURL(ep *bilibili.Episode) string {
+	if ep == nil {
+		return ""
+	}
+	rawURL := normalizeEpisodeURL(ep.URL)
+	switch {
+	case ep.Attribute.Has(bilibili.AttrBangumi):
+		if ep.SeasonID > 0 {
+			return fmt.Sprintf("https://www.bilibili.com/bangumi/play/ss%d", ep.SeasonID)
+		}
+		if ep.EPID > 0 {
+			return fmt.Sprintf("https://www.bilibili.com/bangumi/play/ep%d", ep.EPID)
+		}
+		if ep.MediaID > 0 {
+			return fmt.Sprintf("https://www.bilibili.com/bangumi/media/md%d", ep.MediaID)
+		}
+		return rawURL
+	case ep.Attribute.Has(bilibili.AttrCheese):
+		if ep.SeasonID > 0 {
+			return fmt.Sprintf("https://www.bilibili.com/cheese/play/ss%d", ep.SeasonID)
+		}
+		if rawURL != "" {
+			return rawURL
+		}
+		if ep.EPID > 0 {
+			if ep.Attribute.Has(bilibili.AttrNeedParse) {
+				return fmt.Sprintf("https://www.bilibili.com/cheese/play/ss%d", ep.EPID)
+			}
+			return fmt.Sprintf("https://www.bilibili.com/cheese/play/ep%d", ep.EPID)
+		}
+		return ""
+	case ep.Attribute.Has(bilibili.AttrLesson):
+		if rawURL != "" {
+			return rawURL
+		}
+		if ep.CourseID > 0 && ep.LessonID > 0 && ep.ItemID > 0 {
+			return fmt.Sprintf("https://mall.bilibili.com/lesson/play?courseId=%d&lessonId=%d&itemId=%d", ep.CourseID, ep.LessonID, ep.ItemID)
+		}
+		return ""
+	case ep.Attribute.Has(bilibili.AttrAudio):
+		if ep.SID > 0 {
+			return fmt.Sprintf("https://www.bilibili.com/audio/au%d", ep.SID)
+		}
+		return rawURL
+	}
+	if bvid := strings.TrimSpace(ep.BVID); bvid != "" {
+		return "https://www.bilibili.com/video/" + bvid
+	}
+	if ep.AID > 0 {
+		return "https://www.bilibili.com/video/" + bilibili.AidToBvid(ep.AID)
+	}
+	return rawURL
+}
+
+func taskParseURL(t *download.Task) string {
+	if t == nil {
+		return ""
+	}
+	return episodeParseURL(t.Episode)
+}
+
+func taskGroupParseURL(g *taskGroup) string {
+	if g == nil {
+		return ""
+	}
+	for i := range g.Tasks {
+		if u := taskParseURL(&g.Tasks[i]); u != "" {
+			return u
+		}
+	}
+	if bvid := strings.TrimSpace(g.BVID); bvid != "" {
+		return "https://www.bilibili.com/video/" + bvid
+	}
+	return ""
+}
 
 // taskGroup aggregates download tasks belonging to the same Bilibili video (multi-P).
 type taskGroup struct {
@@ -723,15 +808,11 @@ func (a *App) completedTaskGroupCardView(c *ui.Context, g *taskGroup) {
 	open := isGroupExpanded(a.compGroupOpen, g.Key, len(g.Tasks))
 
 	var totalSize int64
-	var latestDone int64
 	allIDs := make([]string, len(g.Tasks))
 	for i := range g.Tasks {
 		t := &g.Tasks[i]
 		allIDs[i] = t.ID
 		totalSize += t.TotalSize
-		if t.CompletedAt > latestDone {
-			latestDone = t.CompletedAt
-		}
 	}
 	ui.Column(c.Key("cgrp-"+g.Key)).Radius(14).Background(p.surface).Border(0.5, p.hairline).Children(func() {
 		ui.Row(c.Key("hdr")).Padding(12, 16).Gap(12).AlignItems(ui.Center).Children(func() {
@@ -779,15 +860,19 @@ func (a *App) completedTaskGroupCardView(c *ui.Context, g *taskGroup) {
 				if totalSize > 0 {
 					meta = append(meta, "合计 "+formatBytes(totalSize))
 				}
-				if latestDone > 0 {
-					meta = append(meta, formatDateTime(latestDone))
-				}
 				if len(meta) > 0 {
 					ui.Text(c, strings.Join(meta, " · ")).FontSize(11.5).FontFeatures("tnum").TextColor(p.muted).SingleLine()
 				}
 			})
 
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if parseURL := taskGroupParseURL(g); parseURL != "" {
+					if subtlePill(c.Key("grp-parse"), p, iconLink, "进入解析").Height(28).PaddingX(11).
+						Margin(0, 4, 0, 0).Label("进入解析："+g.Title).
+						Tooltip("进入解析页面，下载其他分P或附加内容").Clicked() {
+						a.openParseURL(parseURL)
+					}
+				}
 				if iconBtn(c.Key("grp-dir"), iconFolder, 15, p.muted, "打开目标目录").Clicked() {
 					a.openFolder(g.Dir)
 				}
@@ -811,6 +896,8 @@ func (a *App) completedTaskGroupCardView(c *ui.Context, g *taskGroup) {
 func (a *App) completedSubTaskRowView(c *ui.Context, t *download.Task, idx int) {
 	p := a.pal
 	subs := a.taskSubtitles(t)
+	hasSubs := len(subs) > 0
+
 	row := ui.Row(c.Key("csub-"+t.ID)).Padding(9, 16, 9, 22).Gap(12).AlignItems(ui.Center)
 	bg := ui.Transparent
 	if row.Hovered() {
@@ -818,16 +905,13 @@ func (a *App) completedSubTaskRowView(c *ui.Context, t *download.Task, idx int) 
 	}
 	row.Background(row.AnimateColor(animKey("bg", p.dark), bg, ui.Animation{Duration: 90 * time.Millisecond}))
 
-	row.Children(func() {
+	renderMain := func() {
 		ui.Box(c).Width(42).Padding(2.5, 6).Radius(6).Background(p.hover).Center().Shrink(0).Children(func() {
 			ui.Text(c, partBadgeLabel(t, idx)).FontSize(11).FontWeight(700).FontFeatures("tnum").TextColor(p.muted).SingleLine()
 		})
 
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, t.Title).FontSize(13).FontWeight(500).TextColor(p.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-				ui.Text(c, formatDateTime(t.CompletedAt)).FontSize(11).FontFeatures("tnum").TextColor(p.faint).SingleLine()
-			})
+			ui.Text(c, t.Title).FontSize(13).FontWeight(500).TextColor(p.text).SingleLine()
 			ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
 				for _, b := range t.Badges() {
 					tagChip(c, b, p.hover, p.muted)
@@ -841,8 +925,25 @@ func (a *App) completedSubTaskRowView(c *ui.Context, t *download.Task, idx int) 
 			})
 		})
 
+		if hasSubs {
+			ui.Icon(c, iconChevronRight).Size(14, 14).TextColor(p.faint)
+		}
+	}
+
+	row.Children(func() {
+		if hasSubs {
+			openBtn := ui.ButtonBase(c.Key("open-sub")).Grow(1).Shrink(1).MinWidth(0).Gap(12).
+				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).
+				Label(t.Title).Tooltip("点击进入字幕查看页面")
+			openBtn.Children(renderMain)
+			if openBtn.Clicked() {
+				a.openSubtitleViewer(t.Title, subs)
+			}
+		} else {
+			ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(12).AlignItems(ui.Center).Children(renderMain)
+		}
+
 		ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
-			a.subtitleTriggerPill(c, "sub", t.Title, subs)
 			if t.OutputPath != "" {
 				if iconBtn(c.Key("play"), iconExternal, 14, p.accent, "打开文件").Clicked() {
 					_ = mygo.Shell.OpenPath(t.OutputPath)
@@ -865,22 +966,20 @@ func (a *App) completedTaskCardView(c *ui.Context, t *download.Task) {
 		cover = t.Episode.Cover
 	}
 	subs := a.taskSubtitles(t)
+	hasSubs := len(subs) > 0
 
-	row := ui.Row(c.Key("comp-"+t.ID)).Padding(10, 12).Gap(14).Radius(11).AlignItems(ui.Center)
+	row := ui.Row(c.Key("comp-"+t.ID)).Padding(10, 12).Gap(12).Radius(11).AlignItems(ui.Center)
 	bg := ui.Transparent
 	if row.Hovered() {
 		bg = p.hover
 	}
 	row.Background(row.AnimateColor(animKey("bg", p.dark), bg, ui.Animation{Duration: 100 * time.Millisecond}))
 
-	row.Children(func() {
+	renderMain := func() {
 		a.thumbBox(c, cover, 88, 54, 7).Shadow(0, 3, 9, -2, p.cardShade)
 
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, t.Title).FontSize(14).FontWeight(600).TextColor(p.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-				ui.Text(c, formatDateTime(t.CompletedAt)).FontSize(11.5).FontFeatures("tnum").TextColor(p.faint).SingleLine()
-			})
+			ui.Text(c, t.Title).FontSize(14).FontWeight(600).TextColor(p.text).SingleLine()
 			ui.Row(c).Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
 				for _, b := range t.Badges() {
 					tagChip(c, b, p.hover, p.muted)
@@ -894,8 +993,32 @@ func (a *App) completedTaskCardView(c *ui.Context, t *download.Task) {
 			}
 		})
 
-		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			a.subtitleTriggerPill(c, "sub", t.Title, subs)
+		if hasSubs {
+			ui.Icon(c, iconChevronRight).Size(15, 15).TextColor(p.faint)
+		}
+	}
+
+	row.Children(func() {
+		if hasSubs {
+			openBtn := ui.ButtonBase(c.Key("open-sub")).Grow(1).Shrink(1).MinWidth(0).Gap(14).
+				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).
+				Label(t.Title).Tooltip("点击进入字幕查看页面")
+			openBtn.Children(renderMain)
+			if openBtn.Clicked() {
+				a.openSubtitleViewer(t.Title, subs)
+			}
+		} else {
+			ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(14).AlignItems(ui.Center).Children(renderMain)
+		}
+
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if parseURL := taskParseURL(t); parseURL != "" {
+				if subtlePill(c.Key("parse"), p, iconLink, "进入解析").Height(28).PaddingX(11).
+					Margin(0, 4, 0, 0).Label("进入解析："+t.Title).
+					Tooltip("进入解析页面，下载其他分P或附加内容").Clicked() {
+					a.openParseURL(parseURL)
+				}
+			}
 			if t.OutputPath != "" {
 				if iconBtn(c.Key("play"), iconExternal, 15, p.accent, "打开文件").Clicked() {
 					_ = mygo.Shell.OpenPath(t.OutputPath)

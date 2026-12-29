@@ -280,6 +280,7 @@ func (a *App) accountRowView(c *ui.Context) {
 		}
 		if item(iconSettings, "偏好设置…", shortcut, false) {
 			a.accountOpen = false
+			a.closeSubtitleViewer()
 			a.page = pageSettings
 		}
 		ui.Box(c).Height(0.5).Margin(4, 8).Background(p.popoverEdge)
@@ -399,6 +400,7 @@ func (a *App) loginDialogView(c *ui.Context) {
 // --- My Library (Favorites / Subscriptions / Followed Bangumi) ---
 
 func (a *App) openLibrary() {
+	a.closeSubtitleViewer()
 	a.page = pageLibrary
 	a.loadLibraryTab(false)
 }

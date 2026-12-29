@@ -514,6 +514,16 @@ func formatSpeed(bps int64) string {
 	return formatBytes(bps) + "/s"
 }
 
+func formatBitrate(bps int64) string {
+	if bps <= 0 {
+		return ""
+	}
+	if bps >= 1_000_000 {
+		return fmt.Sprintf("%.1f Mbps", float64(bps)/1_000_000)
+	}
+	return fmt.Sprintf("%d kbps", (bps+500)/1000)
+}
+
 func formatDuration(sec int) string {
 	if sec <= 0 {
 		return "--:--"
