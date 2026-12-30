@@ -455,7 +455,7 @@ func (a *App) activeTaskGroupCardView(c *ui.Context, g *taskGroup) {
 				})
 			})
 
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Selectable().Children(func() {
 				// Clickable title area also toggles expand/collapse
 				titleBtn := ui.ButtonBase(c.Key("hdr-title")).WidthPercent(100).AlignItems(ui.Center).Justify(ui.Start).
 					Gap(8).FocusRing(false).Label(g.Title)
@@ -564,7 +564,7 @@ func (a *App) activeSubTaskRowView(c *ui.Context, t *download.Task, idx int) {
 			ui.Text(c, partBadgeLabel(t, idx)).FontSize(11).FontWeight(700).FontFeatures("tnum").TextColor(p.muted).SingleLine()
 		})
 
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(5).Children(func() {
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(5).Selectable().Children(func() {
 			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, t.Title).FontSize(13).FontWeight(500).TextColor(p.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				for _, b := range t.Badges() {
@@ -655,7 +655,7 @@ func (a *App) activeTaskCardView(c *ui.Context, t *download.Task) {
 	card.Children(func() {
 		a.thumbBox(c, cover, 108, 66, 8).Shadow(0, 4, 12, -3, p.cardShade)
 
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(7).Children(func() {
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(7).Selectable().Children(func() {
 			// Title & status pill
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, t.Title).FontSize(14).FontWeight(600).TextColor(p.text).SingleLine().Grow(1).Shrink(1).MinWidth(0)
@@ -837,7 +837,7 @@ func (a *App) completedTaskGroupCardView(c *ui.Context, g *taskGroup) {
 				})
 			})
 
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Selectable().Children(func() {
 				titleBtn := ui.ButtonBase(c.Key("hdr-title")).WidthPercent(100).AlignItems(ui.Center).Justify(ui.Start).
 					Gap(8).FocusRing(false).Label(g.Title)
 				titleBtn.Children(func() {

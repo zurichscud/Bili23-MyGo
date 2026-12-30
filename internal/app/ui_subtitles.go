@@ -109,9 +109,6 @@ func (a *App) subtitleViewerPageView(c *ui.Context) {
 				}
 				ui.Spacer(c)
 				if curTrack.File != "" {
-					if subtlePill(c.Key("sub-open-ext"), p, iconExternal, "外部打开").Height(30).Clicked() {
-						_ = mygo.Shell.OpenPath(curTrack.File)
-					}
 					if subtlePill(c.Key("sub-reveal"), p, iconFolder, "显示文件").Height(30).Clicked() {
 						mygo.Shell.ShowItemInFolder(curTrack.File)
 					}
@@ -136,7 +133,7 @@ func (a *App) subtitleViewerPageView(c *ui.Context) {
 				ui.Box(c).Size(40, 40).Radius(11).Background(p.accentSoft).Center().Shrink(0).Children(func() {
 					ui.Icon(c, iconSubtitles).Size(20, 20).TextColor(p.accent)
 				})
-				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
+				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Selectable().Children(func() {
 					title := sv.title
 					if title == "" {
 						title = "字幕查看"
@@ -185,7 +182,7 @@ func (a *App) subtitleViewerPageView(c *ui.Context) {
 				if sv.loadErr != "" {
 					ui.Column(c).Fill().Center().Gap(10).Padding(24).Children(func() {
 						ui.Icon(c, iconWarn).Size(28, 28).TextColor(p.amber)
-						ui.Text(c, sv.loadErr).FontSize(13).TextColor(p.red).TextAlign(ui.Center)
+						ui.Text(c, sv.loadErr).FontSize(13).TextColor(p.red).TextAlign(ui.Center).Selectable()
 					})
 					return
 				}
@@ -249,7 +246,7 @@ func (a *App) subtitleViewerPageView(c *ui.Context) {
 								raw = "（未找到匹配行）"
 							}
 						}
-						ui.Text(c, raw).FontSize(12.5).FontFeatures("tnum").TextColor(p.text).LineHeight(1.55)
+						ui.Text(c, raw).FontSize(12.5).FontFeatures("tnum").TextColor(p.text).LineHeight(1.55).Selectable()
 					})
 				}
 			})

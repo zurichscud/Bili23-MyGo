@@ -675,7 +675,7 @@ func (a *App) parseHomeInputView(c *ui.Context) {
 		if a.parseErr != "" {
 			ui.Row(c).Padding(10, 14).Radius(10).Background(p.redSoft).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, iconWarn).Size(15, 15).TextColor(p.red)
-				ui.Text(c, a.parseErr).FontSize(12.5).TextColor(p.red).Grow(1)
+				ui.Text(c, a.parseErr).FontSize(12.5).TextColor(p.red).Grow(1).Selectable()
 			})
 		}
 	})
@@ -979,7 +979,7 @@ func (a *App) parsePreviewView(c *ui.Context) {
 			if a.parseErr != "" {
 				ui.Row(c).Padding(10, 14).Radius(10).Background(p.redSoft).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Icon(c, iconWarn).Size(15, 15).TextColor(p.red)
-					ui.Text(c, a.parseErr).FontSize(12.5).TextColor(p.red).Grow(1)
+					ui.Text(c, a.parseErr).FontSize(12.5).TextColor(p.red).Grow(1).Selectable()
 				})
 			}
 
@@ -1048,7 +1048,7 @@ func (a *App) parseResultBodyView(c *ui.Context, res *bilibili.ParseResult) {
 					})
 			}
 
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Selectable().Children(func() {
 				// Eyebrow row: Category + unified BVID / publish date when shared across all items
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 					ui.Text(c, res.Category).FontSize(12).FontWeight(700).TextColor(p.accent).SingleLine()
@@ -1573,7 +1573,7 @@ func (a *App) downloadOptionsBarView(c *ui.Context) {
 				ui.Text(c, "正在探测媒体流与文件大小…").FontSize(12).TextColor(p.muted)
 			case a.previewErr != "":
 				ui.Icon(c, iconWarn).Size(14, 14).TextColor(p.amber)
-				ui.Text(c, "流预览提示："+a.previewErr).FontSize(12).TextColor(p.amber)
+				ui.Text(c, "流预览提示："+a.previewErr).FontSize(12).TextColor(p.amber).Selectable()
 			case a.previewSel != nil:
 				s := a.previewSel
 				tagChip(c, s.MediaType.String(), p.blueSoft, p.blue)
@@ -1798,7 +1798,7 @@ func (a *App) batchDialogView(c *ui.Context) {
 		ui.TextArea(c.Key("batch-ta"), &b.text).Height(186).Placeholder("https://www.bilibili.com/video/BV...\nBV1xx411c7mD\nep123456")
 
 		if b.err != "" {
-			ui.Text(c, b.err).FontSize(12).TextColor(p.red)
+			ui.Text(c, b.err).FontSize(12).TextColor(p.red).Selectable()
 		}
 		if b.parsing {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -2004,7 +2004,7 @@ func (a *App) episodePreviewDialogView(c *ui.Context) {
 			if ep.Cover != "" {
 				a.thumbBox(c, ep.Cover, 84, 52, 8).Shadow(0, 4, 12, -3, p.cardShade)
 			}
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(5).Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(5).Selectable().Children(func() {
 				ui.Text(c, ep.Title).FontSize(16).FontWeight(700).LetterSpacing(-0.2).
 					TextColor(p.text).LineHeight(1.3).Selectable()
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
@@ -2074,7 +2074,7 @@ func (a *App) episodePreviewDialogView(c *ui.Context) {
 				case d.err != "":
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconWarn).Size(14, 14).TextColor(p.amber)
-						ui.Text(c, d.err).FontSize(12.5).TextColor(p.amber).Grow(1).Shrink(1).MinWidth(0)
+						ui.Text(c, d.err).FontSize(12.5).TextColor(p.amber).Grow(1).Shrink(1).MinWidth(0).Selectable()
 						if subtlePill(c.Key("ep-prev-retry"), p, iconRefresh, "重试").Height(26).PaddingX(10).Clicked() {
 							a.openEpisodePreviewDialog(ep)
 						}
@@ -2114,7 +2114,7 @@ func (a *App) episodePreviewDialogView(c *ui.Context) {
 						ui.Text(c, "音频："+strings.Join(parts, " · ")).FontSize(12.5).FontFeatures("tnum").TextColor(p.muted).Selectable()
 					}
 					if total := s.EstimatedVideoSize + s.EstimatedAudioSize; total > 0 {
-						ui.Text(c, "预估合计："+formatBytes(total)).FontSize(12.5).FontWeight(700).FontFeatures("tnum").TextColor(p.accent)
+						ui.Text(c, "预估合计："+formatBytes(total)).FontSize(12.5).FontWeight(700).FontFeatures("tnum").TextColor(p.accent).Selectable()
 					}
 				}
 			})

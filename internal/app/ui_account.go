@@ -337,7 +337,7 @@ func (a *App) loginDialogView(c *ui.Context) {
 				statusMsg = "二维码已过期，请点击刷新"
 				statusColor = p.amber
 			}
-			ui.Text(c, statusMsg).FontSize(12.5).FontWeight(500).TextColor(statusColor).TextAlign(ui.Center)
+			ui.Text(c, statusMsg).FontSize(12.5).FontWeight(500).TextColor(statusColor).TextAlign(ui.Center).Selectable()
 
 			ui.Box(c).Size(224, 224).Radius(16).Background(ui.Hex("#FFFFFF")).
 				Border(0.5, ui.RGBA(0, 0, 0, 0.08)).
@@ -384,7 +384,7 @@ func (a *App) loginDialogView(c *ui.Context) {
 				ui.TextArea(c.Key("cookie-ta"), &l.cookieTxt).Height(124).
 					Placeholder("SESSDATA=...; bili_jct=...; DedeUserID=...")
 				if l.cookieErr != "" {
-					ui.Text(c, l.cookieErr).FontSize(12).TextColor(p.red)
+					ui.Text(c, l.cookieErr).FontSize(12).TextColor(p.red).Selectable()
 				}
 				ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
 					if actionPill(c.Key("cookie-submit"), iconCheck, "验证并登录", p.accent, p.onAccent).
@@ -506,7 +506,7 @@ func (a *App) libraryPageView(c *ui.Context) {
 			}
 			if a.lib.err != "" {
 				ui.Column(c).Padding(80, 20).Center().Gap(12).Children(func() {
-					ui.Text(c, a.lib.err).FontSize(13.5).TextColor(p.red)
+					ui.Text(c, a.lib.err).FontSize(13.5).TextColor(p.red).Selectable()
 					if subtlePill(c.Key("lib-retry"), p, iconRefresh, "重试").Clicked() {
 						a.loadLibraryTab(true)
 					}

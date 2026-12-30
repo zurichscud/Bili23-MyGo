@@ -186,7 +186,7 @@ func (a *App) logsListView(c *ui.Context) {
 			}
 		})
 
-		ui.Column(c).Radius(12).Background(p.surface).Border(0.5, p.hairline).Dividers(0.5, p.hairline).Children(func() {
+		ui.Column(c).Radius(12).Background(p.surface).Border(0.5, p.hairline).Dividers(0.5, p.hairline).Selectable().Children(func() {
 			shown := 0
 			for i := len(logs) - 1; i >= 0; i-- {
 				l := logs[i]

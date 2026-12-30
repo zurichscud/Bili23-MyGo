@@ -103,7 +103,7 @@ func (a *App) settingRow(c *ui.Context, label, desc string, control func()) {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
 			ui.Text(c, label).FontSize(13.5).FontWeight(500).TextColor(p.text)
 			if desc != "" {
-				ui.Text(c, desc).FontSize(12).TextColor(p.muted).LineHeight(1.4)
+				ui.Text(c, desc).FontSize(12).TextColor(p.muted).LineHeight(1.4).Selectable()
 			}
 		})
 		control()
@@ -495,7 +495,7 @@ func (a *App) settingsNamingTab(c *ui.Context) {
 
 			// Live multi-shape path preview
 			samples, err := naming.PreviewRule(a.namingRuleInput, curRule.Type)
-			ui.Column(c).Padding(12, 14).Radius(11).Background(p.bg).Border(0.5, p.hairline).Gap(7).Children(func() {
+			ui.Column(c).Padding(12, 14).Radius(11).Background(p.bg).Border(0.5, p.hairline).Gap(7).Selectable().Children(func() {
 				if err != nil {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconWarn).Size(14, 14).TextColor(p.red)
