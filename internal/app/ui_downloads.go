@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -919,9 +918,6 @@ func (a *App) completedSubTaskRowView(c *ui.Context, t *download.Task, idx int) 
 				if t.TotalSize > 0 {
 					ui.Text(c, formatBytes(t.TotalSize)).FontSize(11).FontFeatures("tnum").TextColor(p.muted)
 				}
-				if t.OutputPath != "" {
-					ui.Text(c, filepath.Base(t.OutputPath)).FontSize(11).TextColor(p.faint).SingleLine()
-				}
 			})
 		})
 
@@ -934,7 +930,7 @@ func (a *App) completedSubTaskRowView(c *ui.Context, t *download.Task, idx int) 
 		if hasSubs {
 			openBtn := ui.ButtonBase(c.Key("open-sub")).Grow(1).Shrink(1).MinWidth(0).Gap(12).
 				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).
-				Label(t.Title).Tooltip("点击进入字幕查看页面")
+				Label(t.Title)
 			openBtn.Children(renderMain)
 			if openBtn.Clicked() {
 				a.openSubtitleViewer(t.Title, subs)
@@ -945,9 +941,6 @@ func (a *App) completedSubTaskRowView(c *ui.Context, t *download.Task, idx int) 
 
 		ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
 			if t.OutputPath != "" {
-				if iconBtn(c.Key("play"), iconExternal, 14, p.accent, "打开文件").Clicked() {
-					_ = mygo.Shell.OpenPath(t.OutputPath)
-				}
 				if iconBtn(c.Key("reveal"), iconFolder, 14, p.muted, "在文件管理器中显示").Clicked() {
 					mygo.Shell.ShowItemInFolder(t.OutputPath)
 				}
@@ -988,9 +981,6 @@ func (a *App) completedTaskCardView(c *ui.Context, t *download.Task) {
 					ui.Text(c, formatBytes(t.TotalSize)).FontSize(11.5).FontFeatures("tnum").TextColor(p.muted)
 				}
 			})
-			if t.OutputPath != "" {
-				ui.Text(c, filepath.Base(t.OutputPath)).FontSize(11.5).TextColor(p.faint).SingleLine()
-			}
 		})
 
 		if hasSubs {
@@ -1002,7 +992,7 @@ func (a *App) completedTaskCardView(c *ui.Context, t *download.Task) {
 		if hasSubs {
 			openBtn := ui.ButtonBase(c.Key("open-sub")).Grow(1).Shrink(1).MinWidth(0).Gap(14).
 				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).
-				Label(t.Title).Tooltip("点击进入字幕查看页面")
+				Label(t.Title)
 			openBtn.Children(renderMain)
 			if openBtn.Clicked() {
 				a.openSubtitleViewer(t.Title, subs)
@@ -1020,9 +1010,6 @@ func (a *App) completedTaskCardView(c *ui.Context, t *download.Task) {
 				}
 			}
 			if t.OutputPath != "" {
-				if iconBtn(c.Key("play"), iconExternal, 15, p.accent, "打开文件").Clicked() {
-					_ = mygo.Shell.OpenPath(t.OutputPath)
-				}
 				if iconBtn(c.Key("reveal"), iconFolder, 15, p.muted, "在文件管理器中显示").Clicked() {
 					mygo.Shell.ShowItemInFolder(t.OutputPath)
 				}
